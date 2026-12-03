@@ -13,6 +13,7 @@ from tinygrad.mixin import Mixin
 from tinygrad.codegen import create_linear, contiguous_mops_to_view
 from tinygrad.engine.realize import run_linear, capturing, link_linear
 from tinygrad.codegen.compile import compile_linear, get_targets
+from tinygrad.codegen.memory import memory_plan_rewrite
 from tinygrad.device import Buffer
 
 # **** export: storage becomes EXTERN(slot), bound Variables lose their value and ALLOCs get canonical slots. ctx.externs is what it's linked to
@@ -240,7 +241,7 @@ class Tensor(Mixin):
   def linear_with_externs(self, *lst:Tensor) -> tuple[UOp, tuple[UOp, ...]]:
     """Creates the LINEAR UOp needed to realize these Tensor(s), with its externs."""
     fn, externs = self.export(*lst)
-    return create_linear(fn), externs
+    return memory_plan_rewrite(create_linear(fn)), externs
 
   def schedule_linear(self, *lst:Tensor) -> UOp:
     """Creates the schedule needed to realize these Tensor(s)."""

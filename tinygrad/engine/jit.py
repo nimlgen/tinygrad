@@ -118,9 +118,7 @@ class _TinyJit(Generic[ReturnType]):
     self.cnt: int = 2 if self.fxn is None else 0
     self.prune = prune
 
-  # schedule the captured export on its storage. the prune needs unplanned storage
-  def add_export(self, fn:UOp, externs:tuple[UOp, ...]):
-    with Context(NO_MEMORY_PLANNER=1): self._exports.append((bind_export(create_linear(fn), externs), externs))
+  def add_export(self, fn:UOp, externs:tuple[UOp, ...]): self._exports.append((bind_export(create_linear(fn), externs), externs))
 
   def reset(self):
     assert self.fxn is not None, "can't reset without function"
