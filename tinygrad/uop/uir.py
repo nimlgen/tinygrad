@@ -62,7 +62,7 @@ def _val(v, named:bool, ref:Callable[[UOp], str|None]) -> str:
   if isinstance(v, tuple): return "[" + " ".join(_val(x, False, ref) for x in v) + "]"
   if isinstance(v, UOp) and (r:=ref(v)) is not None: return r
   if isinstance(v, str): return v if re.fullmatch(r"[A-Za-z_][\w:.,+\-]*", v) and v not in _keywords else repr(v)
-  if isinstance(v, bytes): return f"`b64decode('{base64.b64encode(v).decode()}')`"   # a repr is 4x the size and slow to eval
+  if isinstance(v, bytes): return f"`base64:b64decode('{base64.b64encode(v).decode()}')`"   # a repr is 4x the size and slow to eval
   # a python object's repr is evaluated with the names in the module of its type (rdna3 and rdna4 instructions have the same names)
   mod = "" if type(v).__module__ in ("builtins", "tinygrad.dtype", "tinygrad.uop.ops") else type(v).__module__ + ":"
   return "`" + (mod + repr(v)).replace("\n", " ").replace("`", "\\x60") + "`"   # newlines and backticks are only in string literals
@@ -117,20 +117,17 @@ _dtypes = {v.name: v for v in vars(type(dtypes)).values() if isinstance(v, DType
 _named_parse: dict[str, Callable[[str], Any]] = {"dtype": lambda v: _dtypes[v], "addrspace": lambda v: AddrSpace[v],
                                                   "axis": lambda v: AxisType[v], "op": lambda v: _ops[v]}
 
-_hex, _int = re.compile(r"0x[0-9a-fA-F]+").fullmatch, re.compile(r"-?[0-9]+").fullmatch
-_float, _bare_op = re.compile(r"-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?|-?inf|nan").fullmatch, re.compile(r"[a-z_0-9]+").fullmatch
 def _lit(t:str) -> Any:
   """literals: true false 0x2a -3 1.5 1e+20 -inf nan. anything else is a bare word"""
-  if t[0] not in "-0123456789intf": return t
   if t in ("true", "false"): return t == "true"
-  if _hex(t): return int(t, 16)
-  if _int(t): return int(t)
-  if _float(t): return float(t)
+  if re.fullmatch(r"0x[0-9a-fA-F]+", t): return int(t, 16)
+  if re.fullmatch(r"-?[0-9]+", t): return int(t)
+  if re.fullmatch(r"-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?|-?inf|nan", t): return float(t)
   return t
 
 def _eval(expr:str) -> Any:
   """a `python object`: a repr, evaluated with the names in tinygrad.dtype, tinygrad.uop.ops and the module before a ':'. NOTE: this is eval"""
-  ns = {**vars(dtype), **vars(ops), "inf": math.inf, "nan": math.nan, "b64decode": base64.b64decode}
+  ns = {**vars(dtype), **vars(ops), "inf": math.inf, "nan": math.nan}
   if (m:=re.match(r"([\w.]+):(?!=)", expr)):
     ns.update(vars(importlib.import_module(m[1])))
     expr = expr[m.end():]
@@ -205,7 +202,7 @@ def parse_uir(text:str) -> UOp:
     if t[0] == "%": return ref(names, t)
     if t == "invalid": return UOp(Ops.CONST, arg=Invalid)
     if isinstance(v:=_lit(t), str):
-      if bare and _bare_op(t): return expr(names, t, None)   # an assignment's value can be a bare op
+      if bare and re.fullmatch(r"[a-z_0-9]+", t): return expr(names, t, None)   # an assignment's value can be a bare op
       raise ValueError(f"{t!r} is not a %name or a literal" + (f", write ({t} ...)" if t in _ops else ""))
     return UOp.const(v)
   def scope(names:dict[str, UOp|None], close:str|None) -> UOp:
