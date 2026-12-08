@@ -18,7 +18,7 @@ from tinygrad.device import DEV, Buffer
 from tinygrad.dtype import AddrSpace, DType
 from tinygrad.engine.realize import ExecContext, link_linear, pm_exec
 from tinygrad.engine.worker import _WorkerContext, _init_worker
-from tinygrad.helpers import ALL2ALL, HCQ_RUNTIME_DEV, NO_MEMORY_PLANNER, PARALLEL, ceildiv, colored, prod, unwrap
+from tinygrad.helpers import ALL2ALL, NO_MEMORY_PLANNER, PARALLEL, ceildiv, colored, prod, unwrap
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.model import GatedDeltaNetBlock, HCConfig, SSMConfig, TransformerBlock, TransformerConfig
 from tinygrad.renderer import Renderer
@@ -359,14 +359,14 @@ def _worker_compile(task:tuple[Any, UOp, Renderer, dict[str, Any]]) -> tuple[Any
   key, ast, ren, ctx = task
   with Context(**{**ctx, "ALLOW_DEVICE_USAGE": 0}): return key, to_program(ast, ren)
 
-def _worker_hcq_compile(task:tuple[int, UOp, str, str, dict[str, Any]]) -> tuple[int, UOp]:
-  idx, lin_compiled, dev_str, hcq_dev_str, ctx = task
-  with Context(**{**ctx, "DEV": dev_str, "HCQ_RUNTIME_DEV": hcq_dev_str, "ALLOW_DEVICE_USAGE": 0}):
+def _worker_hcq_compile(task:tuple[int, UOp, str, dict[str, Any]]) -> tuple[int, UOp]:
+  idx, lin_compiled, dev_str, ctx = task
+  with Context(**{**ctx, "DEV": dev_str, "ALLOW_DEVICE_USAGE": 0}):
     import tinygrad.runtime.ops_amd, tinygrad.runtime.support.usb  # noqa: F401, E401
     return idx, hcq_compile(lin_compiled, True)
 
 def _compile_cache_key(linear:UOp) -> tuple[Any, ...]:
-  return (linear, 0, False, True, ALL2ALL >= 1, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), NO_MEMORY_PLANNER.value,
+  return (linear, 0, False, True, ALL2ALL >= 1, tuple(DEV.value), NO_MEMORY_PLANNER.value,
           *[x.value for x in to_program_config])
 
 def _sub_programs(linear:UOp, ren:Renderer) -> UOp:
@@ -428,7 +428,6 @@ def _compile_linears(linears:list[UOp], dev:str, jobs:int, pool:_PipePool|None=N
   if not linears: return 0, 0.0
   t0, ren, ctx = time.perf_counter(), Device.renderer_for(dev), {v.key: v.value for v in to_program_context}
   dev_str = ";".join(dict.fromkeys([str(Device.target_for(dev)), str(Device.target_for("CPU"))]))
-  hcq_dev_str = str(Device.target_for("CPU", HCQ_RUNTIME_DEV))
   unique_asts: dict[Any, UOp] = {}
   for lin in linears:
     for c in lin.toposort():
@@ -442,7 +441,7 @@ def _compile_linears(linears:list[UOp], dev:str, jobs:int, pool:_PipePool|None=N
       tasks = sorted(((k, a, ren, ctx) for k, a in unique_asts.items()), key=lambda x: len(x[1].toposort()), reverse=True)
       for key, prg in _run(_worker_compile, tasks): to_program_cache[key] = prg
     pri = priorities if priorities is not None else list(range(len(linears)))
-    hcq_tasks = sorted(((i, _sub_programs(lin, ren), dev_str, hcq_dev_str, ctx) for i, lin in enumerate(linears)
+    hcq_tasks = sorted(((i, _sub_programs(lin, ren), dev_str, ctx) for i, lin in enumerate(linears)
                         if _compile_cache_key(lin) not in schedule_cache), key=lambda x: (pri[x[0]], x[0]))
     for i, hcq_lin in _run(_worker_hcq_compile, hcq_tasks, max(1, len(hcq_tasks) // (max(1, n_w) * 4))):
       schedule_cache[_compile_cache_key(linears[i])] = hcq_lin

@@ -1,6 +1,6 @@
 from dataclasses import replace
 from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, prod, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
-from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target, HCQ_RUNTIME_DEV
+from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
 from tinygrad.device import Device, DEV, host_of
@@ -21,7 +21,8 @@ def _get_call_to_compile(c:UOp) -> tuple[UOp, Renderer]|None:
   # a PROGRAM with a ProgramInfo and a BINARY is already compiled
   if (ast.op is Ops.SINK and isinstance(ast.arg, KernelInfo)) or \
      (ast.op is Ops.PROGRAM and not (isinstance(ast.arg, ProgramInfo) and ast.src[-1].op is Ops.BINARY)):
-    return ast, Device.renderer_for(Device.canonicalize(to_tuple(c.device)[0]), HCQ_RUNTIME_DEV if c.arg.hcq is not None else DEV)
+    dev = Device.canonicalize(to_tuple(c.device)[0])
+    return ast, Device.renderer_for(dev, Device.target_for(dev).get("hcq", "") if c.arg.hcq is not None else "")
   return None
 
 def lower_and_compile(linear:UOp, verbose=True) -> UOp:
@@ -87,7 +88,7 @@ def canonical_alloc_slots(linear:UOp) -> UOp:
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:
   beam, profile = BEAM.value if beam is None else beam, bool(PROFILE or DEBUG >= 2) if profile is None else profile
   if linear.op is Ops.LINEAR: linear = canonical_alloc_slots(linear)
-  key = (linear, beam, bool(validate), profile, tuple(DEV.value), tuple(HCQ_RUNTIME_DEV.value), NO_MEMORY_PLANNER.value,
+  key = (linear, beam, bool(validate), profile, tuple(DEV.value), NO_MEMORY_PLANNER.value,
          *[x.value for x in to_program_config+schedule_config])
   if cache and SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit
   disk_key = {"key": linear.key + repr((key[1:], get_targets(linear))).encode()} if cache and SCACHE >= 2 and not profile else None
