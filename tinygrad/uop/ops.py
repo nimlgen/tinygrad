@@ -474,6 +474,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   # *** uop evaluation ***
 
+  @functools.cache
   def simplify(self):
     if self.op is Ops.CONST: return self
     if self.op is Ops.SINK and all(s.op is Ops.CONST or (s.op is Ops.STACK and all(x.op is Ops.CONST for x in s.src)) for s in self.src): return self
