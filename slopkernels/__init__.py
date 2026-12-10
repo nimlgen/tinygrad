@@ -353,17 +353,16 @@ def generate_all() -> dict[str, str]:
   """Generate all static templated `.uir` files fresh on disk in `tinygrad/llm/kernels/`."""
   return {name: _emit(name, fn)[1] for name, fn in sorted(_BUILDERS.items())}
 
-_SRC_KEY = hashlib.sha256(repr(sorted((str(p), p.stat().st_mtime_ns)
-  for p in [pathlib.Path(__file__).resolve(), *(pathlib.Path(__file__).resolve().parent / "src").glob("*.py")])).encode()).digest()
+_source_key = repr(sorted((str(p), p.stat().st_mtime_ns) for p in pathlib.Path(__file__).resolve().parent.rglob("*.py"))).encode()
 
 @functools.cache
 def get(name:str) -> UOp|None:
   """Generate `tinygrad/llm/kernels/<name>.uir` fresh on disk and return the parsed templated UOp."""
   if (fn := _BUILDERS.get(name)) is None: return None
-  dst, use_cache = UIR_DIR / f"{name}.uir", SCACHE >= 2 and not VIZ
-  def key(): return {"key": hashlib.sha256(name.encode() + _SRC_KEY + dst.read_bytes()).digest()}
-  if use_cache and dst.is_file() and (hit := srccache_get("slop_uir", key())) is not None: return hit
+  dst, cached = UIR_DIR / f"{name}.uir", SCACHE >= 2 and not VIZ
+  def key(): return hashlib.sha256(_source_key + dst.read_bytes()).hexdigest()
+  if cached and dst.is_file() and (hit := srccache_get("slop_uir", key())) is not None: return hit
   with Context(SPEC=0): u = parse_uir(_emit(name, fn)[0].read_text(encoding="utf-8"))
-  return srccache_put("slop_uir", key(), u) if use_cache else u
+  return srccache_put("slop_uir", key(), u) if cached else u
 
 __all__ = ["generate_all", "get"]

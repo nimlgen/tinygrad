@@ -42,12 +42,14 @@ def _load_kernel(name:str) -> UOp|None:
     with Context(SPEC=0): return parse_uir(p.read_text(encoding="utf-8"))
 
 @functools.cache
-def _get_kernel(name:str, device:str|tuple[str, ...]|None, **params:int|float) -> tuple[UOp, frozenset[int]]|None:
+def _get_kernel(name:str, **params:int|float) -> UOp|None:
   if (u := _load_kernel(name)) is None: return None
-  key = {"key": u.key + repr(sorted(params.items())).encode()} if SCACHE >= 2 and not VIZ else None
-  if key is None or (kern := srccache_get("slop_cache", key)) is None:
-    kern = u.specialize(**params)
-    if key is not None: srccache_put("slop_cache", key, kern)
+  if SCACHE < 2 or VIZ: return u.specialize(**params)
+  key = {"key": u.key + repr(sorted(params.items())).encode()}
+  return hit if (hit := srccache_get("slop_cache", key)) is not None else srccache_put("slop_cache", key, u.specialize(**params))
+
+@functools.cache
+def _bind_kernel(kern:UOp, device:str|tuple[str, ...]|None) -> tuple[UOp, frozenset[int]]:
   if kern.op is Ops.SINK and kern.arg is None:
     kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(device), arg=replace(b.arg, device=device))
                             for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
@@ -55,8 +57,8 @@ def _get_kernel(name:str, device:str|tuple[str, ...]|None, **params:int|float) -
 
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
                 *args:Tensor|UOp, axis:int|None=None, **params:int|float) -> Tensor|None:
-  if (hit := _get_kernel(name, device, **params)) is None: return None
-  (kern, used), out = hit, UOp.alloc(out_shape, dtypes.float32, device=device, axis=axis)
+  if (kern := _get_kernel(name, **params)) is None: return None
+  (kern, used), out = _bind_kernel(kern, device), UOp.alloc(out_shape, dtypes.float32, device=device, axis=axis)
   return Tensor(out.after(kern.call(out, *(UOp.const(0) if i not in used else a.uop if isinstance(a, Tensor) else a for i, a in enumerate(args, 1)))))
 
 @functools.cache
