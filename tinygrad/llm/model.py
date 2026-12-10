@@ -8,7 +8,7 @@ from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUA
 from tinygrad.llm.hf import hf_load
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
-from tinygrad.helpers import BASEDIR, SLOP, SCACHE, srccache_get, srccache_put, unwrap, round_up, ceildiv, get_child, prod
+from tinygrad.helpers import BASEDIR, SLOP, srccache_get, srccache_put, unwrap, round_up, ceildiv, get_child, prod
 
 StartPos = tuple[int|UOp, ...]
 Sublayer = Callable[[Tensor], tuple[Tensor, Tensor|None]]
@@ -41,20 +41,16 @@ def _load_kernel(name:str) -> UOp|None:
     from tinygrad.uop.uir import parse_uir
     with Context(SPEC=0): return parse_uir(p.read_text(encoding="utf-8"))
 
-_slop_mtime = functools.cache(lambda: max((p.stat().st_mtime_ns for p in (BASEDIR.parent / "slopkernels").rglob("*.py")), default=0))
-
 @functools.cache
-def _get_kernel(name:str, device:str|tuple[str, ...]|None, **params:int|float) -> tuple[UOp, frozenset[int]]|None:
-  uir = BASEDIR / "llm" / "kernels" / f"{name}.uir"
-  def key() -> str: return repr((name, sorted(params.items()), _slop_mtime(), uir.stat().st_mtime_ns if uir.is_file() else 0))
-  if (kern := srccache_get("kernel_cache", key()) if SCACHE >= 2 else None) is None:
+def _get_kernel(name:str, device:str|tuple[str, ...]|None, **params:int|float) -> tuple[UOp, set[int]]|None:
+  key = repr((name, sorted(params.items()), max((p.stat().st_mtime_ns for p in (BASEDIR.parent/"slopkernels").rglob("*.py")), default=0)))
+  if (kern := srccache_get("slop_cache", key)) is None:
     if (u := _load_kernel(name)) is None: return None
-    kern = u.specialize(**params)
-    if SCACHE >= 2: srccache_put("kernel_cache", key(), kern)
+    kern = srccache_put("slop_cache", key, u.specialize(**params))
   if kern.op is Ops.SINK and kern.arg is None:
     kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(device), arg=replace(b.arg, device=device))
                             for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
-  return kern, frozenset(p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM)
+  return kern, {p.arg.slot for p in kern.toposort() if p.op is Ops.PARAM}
 
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
                 *args:Tensor|UOp, axis:int|None=None, **params:int|float) -> Tensor|None:

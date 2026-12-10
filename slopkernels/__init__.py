@@ -352,14 +352,10 @@ def generate_all() -> dict[str, str]:
   """Generate all static templated `.uir` files fresh on disk in `tinygrad/llm/kernels/`."""
   return {name: _emit(name, fn)[1] for name, fn in sorted(_BUILDERS.items())}
 
-_SLOP_MTIME = max(p.stat().st_mtime_ns for p in pathlib.Path(__file__).resolve().parent.rglob("*.py"))
 @functools.cache
 def get(name:str) -> UOp|None:
+  """Generate `tinygrad/llm/kernels/<name>.uir` fresh on disk and return the parsed templated UOp."""
   if (fn := _BUILDERS.get(name)) is None: return None
-  with Context(SPEC=0):
-    if (dst := UIR_DIR / f"{name}.uir").is_file() and dst.stat().st_mtime_ns >= _SLOP_MTIME:
-      try: return parse_uir(dst.read_text(encoding="utf-8"))
-      except Exception: pass
-    return parse_uir(_emit(name, fn)[0].read_text(encoding="utf-8"))
+  with Context(SPEC=0): return parse_uir(_emit(name, fn)[0].read_text(encoding="utf-8"))
 
 __all__ = ["generate_all", "get"]
