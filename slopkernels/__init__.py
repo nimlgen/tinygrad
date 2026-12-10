@@ -1,12 +1,13 @@
 """slopkernels: optional AMD RDNA3/RDNA4/CDNA templated UIR kernels (always round-tripped through tinygrad/llm/kernels/)."""
 from __future__ import annotations
 
-import functools, os, pathlib, threading
+import functools, hashlib, os, pathlib, threading
 from collections.abc import Callable
 from dataclasses import replace
 
 from tinygrad import Context, UOp, dtypes
 from tinygrad.dtype import AddrSpace, DType
+from tinygrad.helpers import SCACHE, VIZ, srccache_get, srccache_put
 from tinygrad.uop.ops import AxisType, Ops, ParamArg, PatternMatcher, UPat, graph_rewrite
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.uop.uir import parse_uir, render_uir
@@ -352,10 +353,17 @@ def generate_all() -> dict[str, str]:
   """Generate all static templated `.uir` files fresh on disk in `tinygrad/llm/kernels/`."""
   return {name: _emit(name, fn)[1] for name, fn in sorted(_BUILDERS.items())}
 
+_SRC_KEY = hashlib.sha256(repr(sorted((str(p), p.stat().st_mtime_ns)
+  for p in [pathlib.Path(__file__).resolve(), *(pathlib.Path(__file__).resolve().parent / "src").glob("*.py")])).encode()).digest()
+
 @functools.cache
 def get(name:str) -> UOp|None:
   """Generate `tinygrad/llm/kernels/<name>.uir` fresh on disk and return the parsed templated UOp."""
   if (fn := _BUILDERS.get(name)) is None: return None
-  with Context(SPEC=0): return parse_uir(_emit(name, fn)[0].read_text(encoding="utf-8"))
+  dst, use_cache = UIR_DIR / f"{name}.uir", SCACHE >= 2 and not VIZ
+  def key(): return {"key": hashlib.sha256(name.encode() + _SRC_KEY + dst.read_bytes()).digest()}
+  if use_cache and dst.is_file() and (hit := srccache_get("slop_uir", key())) is not None: return hit
+  with Context(SPEC=0): u = parse_uir(_emit(name, fn)[0].read_text(encoding="utf-8"))
+  return srccache_put("slop_uir", key(), u) if use_cache else u
 
 __all__ = ["generate_all", "get"]
