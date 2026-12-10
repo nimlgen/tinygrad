@@ -8,7 +8,7 @@ from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUA
 from tinygrad.llm.hf import hf_load
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
-from tinygrad.helpers import SLOP, unwrap, round_up, ceildiv, get_child, prod
+from tinygrad.helpers import SLOP, SCACHE, srccache_get, srccache_put, unwrap, round_up, ceildiv, get_child, prod
 
 StartPos = tuple[int|UOp, ...]
 Sublayer = Callable[[Tensor], tuple[Tensor, Tensor|None]]
@@ -43,7 +43,10 @@ def _load_kernel(name:str) -> UOp|None:
 
 @functools.cache
 def _get_kernel(name:str, **params:int|float) -> UOp|None:
-  return None if (u := _load_kernel(name)) is None else u.specialize(**params)
+  if (u := _load_kernel(name)) is None: return None
+  if SCACHE < 2: return u.specialize(**params)
+  if (hit := srccache_get("slop_cache", key:={"key": u.key + repr(sorted(params.items())).encode()})) is not None: return hit
+  return srccache_put("slop_cache", key, u.specialize(**params))
 
 def _run_kernel(name:str, out_shape:tuple[int, ...], device:str|tuple[str, ...]|None,
                 *args:Tensor|UOp, axis:int|None=None, **params:int|float) -> Tensor|None:
