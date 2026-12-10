@@ -11,16 +11,14 @@ def add_to_ctx(ctx, x:UOp):
   ctx[0].append(x)
   return ret
 
-def is_implicit_storage(ctx, x:UOp) -> bool:
+def is_implicit_storage(alloc_start:int, x:UOp) -> bool:
   # Variables are caller-provided values (slot -1); positional scalar params (slot >= 0) are already captured
-  return (x.is_variable and x.arg.slot == -1) or x.op is Ops.BUFFER or (x.op is Ops.ALLOC and x.arg.bind_on_realize and x.arg.slot < ctx[2])
+  return (x.is_variable and x.arg.slot == -1) or x.op is Ops.BUFFER or (x.op is Ops.ALLOC and x.arg.bind_on_realize and x.arg.slot < alloc_start)
 
 pm_ctx = PatternMatcher([
   # Capture caller-owned storage, not allocations created while tracing this function.
-  (UPat(GroupOp.Defines, name="x"), lambda ctx,x: add_to_ctx(ctx,x) if is_implicit_storage(ctx, x) else None),
-  (UPat((Ops.AFTER, Ops.STAGE), name="x"), lambda ctx,x: add_to_ctx(ctx,x) if
-   not any(p.op is Ops.PARAM and p.arg.slot >= 0 for p in x.backward_slice) and
-   any(is_implicit_storage(ctx, b) for b in x.backward_slice) else None),
+  (UPat(GroupOp.Defines, name="x"), lambda ctx,x: add_to_ctx(ctx,x) if is_implicit_storage(ctx[2], x) else None),
+  (UPat((Ops.AFTER, Ops.STAGE), name="x"), lambda ctx,x: add_to_ctx(ctx,x) if ctx[3].get(x) == 2 else None),
 ])
 
 def invalid_outputs(uret:UOp) -> set[UOp]:
@@ -66,7 +64,12 @@ def function(fxn=None, *, precompile:bool=False, precompile_backward:bool=False,
 
     # caller-owned storage left in the graph becomes implicit inputs
     num_explicit = len(call_uops)
-    uret = graph_rewrite(uret, pm_ctx, (call_uops, invalid_outputs(uret), alloc_start), bottom_up=True, name="get_implicit_inputs")
+    flags: dict[UOp, int] = {}
+    for u in (*uret.backward_slice, uret):
+      f = 1 if u.op is Ops.PARAM and u.arg.slot >= 0 else 2 if is_implicit_storage(alloc_start, u) else 0
+      for c in u.src_without_body: f |= flags[c]
+      flags[u] = f
+    uret = graph_rewrite(uret, pm_ctx, (call_uops, invalid_outputs(uret), alloc_start, flags), bottom_up=True, name="get_implicit_inputs")
     if not allow_implicit:
       implicit_buffers = [x for x in call_uops[num_explicit:] if x.op in {Ops.BUFFER, Ops.ALLOC}]
       if implicit_buffers:
