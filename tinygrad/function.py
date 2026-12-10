@@ -18,9 +18,7 @@ def is_implicit_storage(ctx, x:UOp) -> bool:
 pm_ctx = PatternMatcher([
   # Capture caller-owned storage, not allocations created while tracing this function.
   (UPat(GroupOp.Defines, name="x"), lambda ctx,x: add_to_ctx(ctx,x) if is_implicit_storage(ctx, x) else None),
-  (UPat((Ops.AFTER, Ops.STAGE), name="x"), lambda ctx,x: add_to_ctx(ctx,x) if
-   not any(p.op is Ops.PARAM and p.arg.slot >= 0 for p in x.backward_slice) and
-   any(is_implicit_storage(ctx, b) for b in x.backward_slice) else None),
+  (UPat((Ops.AFTER, Ops.STAGE), name="x"), lambda ctx,x: add_to_ctx(ctx,x) if x in ctx[3] else None),
 ])
 
 def invalid_outputs(uret:UOp) -> set[UOp]:
@@ -66,7 +64,12 @@ def function(fxn=None, *, precompile:bool=False, precompile_backward:bool=False,
 
     # caller-owned storage left in the graph becomes implicit inputs
     num_explicit = len(call_uops)
-    uret = graph_rewrite(uret, pm_ctx, (call_uops, invalid_outputs(uret), alloc_start), bottom_up=True, name="get_implicit_inputs")
+    ctx = (call_uops, invalid_outputs(uret), alloc_start, implicit:=set[UOp]())
+    explicit: set[UOp] = set()
+    for u in uret.toposort():
+      if (u.op is Ops.PARAM and u.arg.slot >= 0) or not explicit.isdisjoint(u.src_without_body): explicit.add(u)
+      elif is_implicit_storage(ctx, u) or not implicit.isdisjoint(u.src_without_body): implicit.add(u)
+    uret = graph_rewrite(uret, pm_ctx, ctx, bottom_up=True, name="get_implicit_inputs")
     if not allow_implicit:
       implicit_buffers = [x for x in call_uops[num_explicit:] if x.op in {Ops.BUFFER, Ops.ALLOC}]
       if implicit_buffers:
