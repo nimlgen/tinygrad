@@ -153,6 +153,9 @@ class TestGGUF(unittest.TestCase):
     blob = self._build_gguf(tensors, [("general.name", "test")]) + bytes(32)
     with tempfile.TemporaryDirectory() as d:
       (path := pathlib.Path(d) / "test.gguf").write_bytes(blob)
+      _, entries = gguf_parse(path, device="CPU")
+      self.assertEqual(len({t.uop.base for t, _, _ in entries.values()}), 1)
+      for name, _, _, packed in tensors: self.assertEqual(entries[name][0].data().tobytes(), packed)
       for source in (path, str(path), Tensor(path), Tensor(blob, device="CPU")):
         with self.subTest(source=repr(source)):
           kv, entries = gguf_parse(source)

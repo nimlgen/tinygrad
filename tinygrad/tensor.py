@@ -493,14 +493,18 @@ class Tensor(Mixin):
     Tensor._seed, Tensor._device_seeds, Tensor._device_rng_counters = seed, {}, {}
 
   @staticmethod
-  def _next_counter(device:str, num:int) -> tuple[Tensor, Tensor]:
+  def rng_state(device:str) -> tuple[Tensor, Tensor]:
     if device not in Tensor._device_seeds:
       seed = [int.from_bytes(hashlib.sha256(len(Tensor._device_seeds).to_bytes(4, "big")).digest(), "big"), Tensor._seed]
       Tensor._device_seeds[device] = Tensor(seed, device=device, dtype=dtypes.uint32)
       Tensor._device_rng_counters[device] = Tensor([0], device=device, dtype=dtypes.uint64)
-    counter = Tensor._device_rng_counters[device]
+    return Tensor._device_seeds[device], Tensor._device_rng_counters[device]
+
+  @staticmethod
+  def _next_counter(device:str, num:int) -> tuple[Tensor, Tensor]:
+    seed, counter = Tensor.rng_state(device)
     counter.assign(counter + num)
-    return Tensor._device_seeds[device], (counter - num).bitcast(dtypes.uint32)
+    return seed, (counter - num).bitcast(dtypes.uint32)
 
   # ***** toposort and backward pass *****
 

@@ -1,5 +1,5 @@
 from __future__ import annotations
-import copy, enum, functools, itertools, json, math, pathlib, re
+import copy, enum, functools, importlib.util, itertools, json, math, pathlib, re
 from dataclasses import dataclass, replace
 from typing import Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device, Context
@@ -8,8 +8,12 @@ from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUA
 from tinygrad.llm.hf import hf_load
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
+from tinygrad.codegen import schedule_config, to_program_config
+from tinygrad.codegen.compile import get_targets
+from tinygrad.helpers import JIT, SCACHE, DEBUG, PROFILE, BEAM, NO_MEMORY_PLANNER, ContextVar, source_key, diskcache_get, diskcache_put, disable_gc
 from tinygrad.helpers import SLOP, unwrap, round_up, ceildiv, get_child, prod
 
+CHUNK_SIZE = 32
 StartPos = tuple[int|UOp, ...]
 Sublayer = Callable[[Tensor], tuple[Tensor, Tensor|None]]
 
@@ -80,6 +84,8 @@ def _unview_float(t:Tensor) -> Tensor:
   while uop.op is Ops.CAST and uop.dtype == dtypes.float32 and uop.src[0].dtype in (dtypes.half, dtypes.bfloat16): uop = uop.src[0]
   return Tensor(uop).reshape(t.shape)
 
+INIT_WEIGHTS = ContextVar("INIT_WEIGHTS", 1)
+
 class Linear(nn.Linear):
   ggml_type:int|None = None
   packed:Tensor|None = None
@@ -89,7 +95,8 @@ class Linear(nn.Linear):
   weight_scale_inv:Tensor|None = None
   weight_block_size:tuple[int, int] = (128, 128)
   def __init__(self, in_features:int, out_features:int, bias=True, groups:int=1):
-    super().__init__(in_features, out_features, bias)
+    if INIT_WEIGHTS: super().__init__(in_features, out_features, bias)
+    else: self.weight, self.bias = Tensor.empty(out_features, in_features), Tensor.empty(out_features) if bias else None
     self.in_features, self.out_features, self.groups = in_features, out_features, groups
   def set_quantized(self, decoded:Tensor):
     self.weight = decoded
@@ -1366,10 +1373,11 @@ class Transformer:
     return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
 
   @staticmethod
+  @disable_gc()
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
                 shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int=3) -> tuple[Transformer, dict]:
-    # TODO: remove the need for copy to default device
-    kv, entries = gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
+    device = Device.DEFAULT if shard == 1 and Device.DEFAULT not in ("CL", "WEBGPU") else None
+    kv, entries = gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf, device)
     if draft is not None:
       assert shard == 1, "tensor parallel is not supported for draft"
       dkv, dentries = gguf_parse(draft.to(None).realize() if isinstance(draft, Tensor) else draft)
@@ -1554,7 +1562,7 @@ class Transformer:
         sliding_window_layers=tuple(kv.get('dflash.attention.sliding_window_pattern', ())))
       config = replace(config, dflash=DFlashConfig(draft_cfg, tuple(kv['dflash.target_layers']), kv['dflash.block_size'],
                                                    int(state_dict['dflash.markov_w1.weight'].shape[1]), n_draft))
-    model = Transformer(config)
+    with Context(INIT_WEIGHTS=0): model = Transformer(config)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)  # NOTE: rope_freqs.weight (32,) is unused
@@ -1617,7 +1625,7 @@ class Transformer:
       indexer=IndexerConfig(cfg['index_n_heads'], cfg['index_head_dim'], cfg['index_topk'], rope_dim=cfg['qk_rope_head_dim'],
                             rope_interleave=cfg['indexer_rope_interleave']),
       indexer_shared=tuple(t != 'full' for t in cfg['indexer_types']), rope_interleave=cfg['rope_interleave'])
-    model = Transformer(config)
+    with Context(INIT_WEIGHTS=0): model = Transformer(config)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     for i, block in enumerate(model.blk):
       assert isinstance(block, MLATransformerBlock)
@@ -1645,8 +1653,31 @@ class Transformer:
       for s, data in zip(params, packed): s.replace(data.bitcast(s.dtype))
     return model, cfg
 
+  @disable_gc()
   def warmup(self, prefill:int=1):
-    for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
+    def run():
+      for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
+    if not JIT or SCACHE < 2 or PROFILE or DEBUG >= 2 or self._position_count is not None: return run()
+    if self.config.dflash or self.config.ple or self.config.loop: return run()
+    weights = set(nn.state.get_parameters(self))
+    x = Tensor.empty(1, CHUNK_SIZE, self.config.dim, device=self.token_embd.weight.device)
+    for b in self.blk: b._init_state(x)
+    rng = Tensor.rng_state(Device.DEFAULT)
+    Tensor.realize(*rng, *(t for t in nn.state.get_parameters(self.blk) if t not in weights))
+    inputs = UOp.sink(*(t.uop for t in nn.state.get_parameters((self, rng))))
+    bufs = {u:u.as_extern(i) for i,u in enumerate(u for u in inputs.toposort() if u.op is Ops.BUFFER)}
+    layout = inputs.substitute(bufs)
+    opts = [v.value for v in (*schedule_config, *to_program_config, NO_MEMORY_PLANNER, SLOP, BEAM)]
+    slop = importlib.util.find_spec("slopkernels")
+    files = pathlib.Path(slop.origin).parent.rglob("*.py") if slop and slop.origin else pathlib.Path(__file__).with_name("kernels").glob("*.uir")
+    sources = source_key(), sorted((str(p), p.stat().st_mtime_ns) for p in files)
+    key = {"key":layout.key + repr((self.config, get_targets(layout), sources, opts, getenv("JITBEAM", BEAM.value))).encode()}
+    if (cached:=diskcache_get("llm_jit", key)) is not None:
+      bindings = {v:k for k,v in bufs.items()}
+      self.prefill_jit, self.rollout_jit = (unwrap(j.rebind(bindings)) for j in cached)
+    run()
+    if cached is None and all(jits:=[j.rebind(bufs) for j in (self.prefill_jit, self.rollout_jit)]):
+      diskcache_put("llm_jit", key, jits)
 
   def get_start_pos(self, tokens:list[int]) -> int:
     # recurrent state can't be partially reused after divergence: reuse it only when tokens extend the cached prefix
@@ -1660,7 +1691,7 @@ class Transformer:
     draft_tokens, draft_probs = self.dflash(anchor_id, anchor_pos, temperature, self.token_embd, self.output)
     return self.forward(draft_tokens, temperature, anchor_pos, draft_probs=draft_probs)
 
-  def generate(self, tokens:list[int], chunk_size:int=32, temperature:float=0.0):
+  def generate(self, tokens:list[int], chunk_size:int=CHUNK_SIZE, temperature:float=0.0):
     if self.has_recurrent_block and not amd_custom_kernels_supported(self.token_embd.weight.device): chunk_size = 1
     v_start_pos = UOp.variable("start_pos", 0, self.max_context-1)
     v_toks = UOp.variable("toks", 1, chunk_size)

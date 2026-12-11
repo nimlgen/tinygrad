@@ -197,10 +197,10 @@ readers: dict[int, Callable[[io.BufferedIOBase], Any]] = { 8: read_str, 9: read_
     [ (0,"c",1), (1,"b",1), (2,"H",2), (3,"h",2), (4,"I",4), (5,"i",4), (6,"f",4), (7,"?",1), (10,"Q",8), (11,"q",8), (12,"d",8) ] } }
 read_uint32, read_int32, read_uint64, read_int64 = readers[4], readers[5], readers[10], readers[11]
 
-def gguf_parse(fn: Tensor|str|pathlib.Path) -> tuple[dict, dict[str, tuple[Tensor, tuple[int, ...], int]]]:
+def gguf_parse(fn: Tensor|str|pathlib.Path, device:str|None=None) -> tuple[dict, dict[str, tuple[Tensor, tuple[int, ...], int]]]:
   """
   Parses a .gguf file, returning metadata and `(data, shape, ggml_type)` entries without decoding the weights.
-  Each `data` tensor is a bounded byte view on the source device; paths yield lazy DISK views.
+  Each `data` tensor is a bounded byte view on the source device; paths yield lazy DISK views unless a device is specified.
   Multi-part splits are auto-merged when loaded by path.
   """
   files, state_dict = [fn], {}
@@ -224,6 +224,8 @@ def gguf_parse(fn: Tensor|str|pathlib.Path) -> tuple[dict, dict[str, tuple[Tenso
 
     t_infos = [ (read_str(r), tuple(read_uint64(r) for _ in range(read_uint32(r))), read_int32(r), read_uint64(r)) for _ in range(n_tensors) ]
     data_start = round_up(r.tell(), kv.get("general.alignment", 32))
+    if device is not None and tensor.device != device and not any(name == "per_layer_token_embd.weight" for name, *_ in t_infos):
+      tensor, data_start = tensor[data_start:].to(device).realize(), 0
     for name, dims, typ, off in t_infos:
       if typ in _GGML_NATIVE: block, size = 1, _GGML_NATIVE[typ].itemsize
       elif typ in _GGML_QUANT: block, size = _GGML_QUANT[typ]

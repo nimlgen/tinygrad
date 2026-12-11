@@ -9,7 +9,7 @@ from tinygrad.codegen import create_linear
 from tinygrad.codegen.memory import memory_plan_rewrite, _collect_bufs
 from tinygrad.nn.state import get_parameters
 from tinygrad.uop.movement import mop_cleanup
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var_vals:dict[str, int]) -> list[tuple[UOp, dict[UOp, UOp]]]:
   linears = [l.substitute({e: x.unbound() if x.is_variable else x for e,x in externs.items()}, walk=True) for l,externs in exports]
@@ -112,6 +112,12 @@ class _TinyJit(Generic[ReturnType]):
   def __reduce__(self):
     assert self.captured is not None, "can't pickle an uncaptured JIT"
     return self.__class__, (None, self.captured)
+
+  def rebind(self, mapping:dict[UOp, UOp]) -> "_TinyJit[ReturnType]|None":
+    if (c:=self.captured) is None: return None
+    outputs = {u for t in get_parameters(c.ret) for u in _collect_bufs(t.uop)}
+    if not outputs.isdisjoint(mapping) or any(u not in mapping and u not in outputs for u in c._externs): return None
+    return _TinyJit(None, replace(c, _externs=tuple(mapping.get(u, u) for u in c._externs), _linked=None, _copies={}))
 
   def __get__(self, obj, objtype): return functools.partial(self.__call__, obj) # add support for instance methods
 

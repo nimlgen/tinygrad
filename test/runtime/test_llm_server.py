@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 from unittest.mock import patch
-from tinygrad import Tensor, UOp, Device
+from tinygrad import Tensor, UOp, Device, Context
 from tinygrad.nn.state import get_state_dict
 from tinygrad.llm.model import Transformer, TransformerConfig
 
@@ -16,6 +16,24 @@ class TestTransformerGenerate(unittest.TestCase):
     model = Transformer(TEST_CONFIG)
     model.warmup()
     self.assertIsInstance(next(model.generate([5, 6, 7, 8])), int)
+
+  @Context(SCACHE=2, JIT=1, CACHELEVEL=2, DEBUG=0, PROFILE=0)
+  def test_warmup_rebinds_weights(self):
+    def model(token):
+      m = Transformer(TEST_CONFIG)
+      for name,t in get_state_dict(m).items():
+        w = np.full(t.shape, int(name in ("token_embd.weight", "output_norm.weight")), np.float32)
+        if name == "output.weight": w[token] = 1
+        t.replace(Tensor(w).realize())
+      return m
+    a = model(5)
+    a.warmup()
+    with patch.object(Transformer, "forward", lambda *args: self.fail("retraced")):
+      b = model(7)
+      b.warmup()
+    for m, token in ((a, 5), (b, 7)):
+      gen = m.generate([1, 2, 3])
+      self.assertEqual([next(gen), next(gen)], [token, token])
 
   def test_first_recurrent_generate_before_state_init(self):
     model = Transformer(TEST_CONFIG)
