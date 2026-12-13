@@ -6,7 +6,7 @@ from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, flatte
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
 from tinygrad.device import is_iface_usb, peer_group, host_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, rewrite_group, uopfunc, sym_infer
-from tinygrad.uop.ops import pm_renumber_slots, sint_to_uop, AxisType
+from tinygrad.uop.ops import pm_renumber_slots, sint_to_uop
 from tinygrad.dtype import dtypes, AddrSpace, truncate
 from tinygrad.renderer import Estimates, TinyELF
 from tinygrad.runtime.support.c import Struct
@@ -153,53 +153,6 @@ def cstruct(struct_t:type[Struct], **fields:UOp|int) -> UOp:
   rows = [(flds[n][0], UOp.const(v, flds[n][1])) for n, v in fields.items()]
   buf = UOp.alloc((ctypes.sizeof(struct_t),), dtypes.u8, device=host_of(), name=struct_t.__name__)
   return patch(buf, rows, bytes(ctypes.sizeof(struct_t)))
-
-# **** prep: unwrap multi, staging copies
-
-def unwrap_call(call:UOp) -> UOp|None:
-  if (n:=max([len(to_tuple(a.device)) for a in get_call_arg_uops(call)], default=1)) == 1: return None
-  # each device gets its lane of the args, the device number is bound to it
-  return UOp(Ops.LINEAR, src=tuple(call.replace(src=(call.body, *[a.bind(i) if a.is_variable and a.arg.name == "_device_num" else a.src[i]
-                                                                   if a.op is Ops.MSTACK else a.mselect(i) if len(to_tuple(a.device)) > 1
-                                                                   else a for a in call.src[1:]])) for i in range(n)))
-pm_unwrap_multi = PatternMatcher([(UPat(Ops.CALL, name="call"), unwrap_call)])
-
-def split_rdma(call:UOp, dst:UOp, src:UOp) -> UOp|None:
-  devs = [to_tuple(b.device)[0] for b in (dst, src)]
-  if host_of(devs[0]) == host_of(devs[1]): return None # not 2 nodes
-
-  if not all(Device.target_for(d).interface.endswith("PCI") for d in devs): return None
-  from tinygrad.runtime.ops_rdma import rdma_nic_for, rdma_copy
-  if None in (nics:=[rdma_nic_for(Device[d], Device[min(devs)]) for d in devs]): return None
-  pair = (min(devs), max(devs))
-  return UOp(Ops.LINEAR, src=(rdma_copy(src, unwrap(nics[1]), pair, False), rdma_copy(dst, unwrap(nics[0]), pair, True)))
-
-def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
-  devs = [Device.canonicalize(to_tuple(b.device)[0]) for b in (dst, src)]
-  if any(d.startswith("RDMA") for d in devs): return None # over the nic
-  if not (device:=get_enqueue_dev(call)): return None
-
-  from tinygrad.runtime.ops_disk import is_disk_read
-  host, peer, usb_memcpys = host_of(device), peer_group(device), is_iface_usb(device)
-  mappable = HOST_DEVS | ({"NPY", "DISK"} if usb_memcpys else {"DISK"} if is_disk_read(call) else set()) # ops_disk stages it in the batch
-  if device != host and not all(peer_group(d) == peer or (d.split(":")[0] in mappable and host_of(d) == host) for d in devs):
-    stage = UOp.alloc(src.max_shape, src.dtype, device=host)
-    return UOp(Ops.LINEAR, src=(stage.store_call(src), dst.store_call(stage)))
-
-  for d in devs: Device.get_class(d)
-  if (ret:=Compiled.pm_prep.rewrite(call)) is not None or Device.target_for(device).get("copy", 1): return ret
-  # A kernel runs on its first buffer's device. For a push, slot 0 must be the source, not the destination.
-  push = device != devs[0]
-  args = (src, dst) if push else (dst, src)
-  out = UOp.param(1 if push else 0, dtypes.u8, dst.max_numel() * dst.dtype.itemsize, device=device)
-  inp = UOp.param(0 if push else 1, dtypes.u8, sz:=src.max_numel() * src.dtype.itemsize, device=device)
-  ast = out.index(r:=UOp.range(sz, 0, AxisType.WEAK)).store(inp.index(r).load()).end(r).sink(arg=KernelInfo())
-  return call.replace(src=(ast, *args))
-
-pm_insert_copy_staging = PatternMatcher([
-  (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), name="call", allow_any_len=True), split_rdma),
-  (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), name="call", allow_any_len=True), stage_copy),
-])
 
 # **** batch: calls become queue programs
 

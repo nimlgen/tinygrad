@@ -6,7 +6,7 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import Context
 from tinygrad.uop.ops import Ops, UOp, uopfunc, KernelInfo
 from tinygrad.engine.realize import link_linear, run_linear
-from tinygrad.codegen.compile import compile_linear, lower_and_compile
+from tinygrad.codegen.compile import compile_linear, lower_and_compile, stage_copy
 from tinygrad.codegen import schedule_cache
 from tinygrad.renderer.cstyle import CStyleLanguage
 from tinygrad.renderer.llvmir import LLVMRenderer
@@ -59,7 +59,7 @@ class TestHCQ2Schedule(unittest.TestCase):
     run_schedule(UOp(Ops.LINEAR, src=(copyout, copyin, copyout)), wait=True)
     self.assertEqual(bytes(host.host[:]), bytes(new.host[:]))
 
-  @patch.object(hcq2, "host_of", lambda _: "CPU")
+  @patch("tinygrad.codegen.compile.host_of", lambda _: "CPU")
   def test_staging(self):
     table = [("NULL", "NULL:1"), ("NULL", "CPU"), ("CPU", "NULL"), ("CL", "CPU"), ("CL", "METAL"), ("CL", "CPU", "NULL"),]
     for path in table:
@@ -67,7 +67,7 @@ class TestHCQ2Schedule(unittest.TestCase):
         try: Device[path[0]], Device[path[-1]] # TODO: do not open devices?
         except Exception: self.skipTest(f"{path} needs both devices")
         copy = UOp.param(0, dtypes.uint8, 16, device=path[-1]).store_call(UOp.param(1, dtypes.uint8, 16, device=path[0]))
-        staged = hcq2.stage_copy(copy, *copy.src[1:3])
+        staged = stage_copy(copy, *copy.src[1:3])
         copies = (copy,) if staged is None else staged.src
         self.assertEqual((copies[0].src[2].device, *(c.src[1].device for c in copies)), path)
 

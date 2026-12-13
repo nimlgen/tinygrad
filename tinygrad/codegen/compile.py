@@ -1,14 +1,14 @@
 from dataclasses import replace
 from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
-from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target
+from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target, unwrap
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
-from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
-from tinygrad.device import Device, DEV, host_of
-from tinygrad.dtype import AddrSpace
+from tinygrad.uop.ops import pm_flatten_linear, rewrite_group, AxisType
+from tinygrad.device import Device, DEV, Compiled, HOST_DEVS, is_iface_usb, peer_group, host_of
+from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
 from tinygrad.codegen import create_linear
-from tinygrad.codegen.hcq2 import pm_unwrap_multi, pm_insert_copy_staging, sched_batches, pm_lower_call
+from tinygrad.codegen.hcq2 import get_call_arg_uops, get_enqueue_dev, sched_batches, pm_lower_call
 from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 
 # **** parallel lowering + compilation
@@ -51,6 +51,55 @@ def lower_and_compile(linear:UOp, verbose=True) -> UOp:
   return linear.substitute({c: c.replace(src=(to_program_cache[keys[c]], *c.src[1:])) for c in ar},
                            name="precompile kernels")
 
+# **** plan: unwrap multi, staging copies
+
+def unwrap_call(call:UOp) -> UOp|None:
+  if (n:=max([len(to_tuple(a.device)) for a in get_call_arg_uops(call)], default=1)) == 1: return None
+  # each device gets its lane of the args, the device number is bound to it
+  return UOp(Ops.LINEAR, src=tuple(call.replace(src=(call.body, *[a.bind(i) if a.is_variable and a.arg.name == "_device_num" else a.src[i]
+                                                                   if a.op is Ops.MSTACK else a.mselect(i) if len(to_tuple(a.device)) > 1
+                                                                   else a for a in call.src[1:]])) for i in range(n)))
+pm_unwrap_multi = PatternMatcher([(UPat(Ops.CALL, name="call"), unwrap_call)])
+
+def split_rdma(call:UOp, dst:UOp, src:UOp) -> UOp|None:
+  devs = [to_tuple(b.device)[0] for b in (dst, src)]
+  if host_of(devs[0]) == host_of(devs[1]): return None # not 2 nodes
+
+  if not all(Device.target_for(d).interface.endswith("PCI") for d in devs): return None
+  from tinygrad.runtime.ops_rdma import rdma_nic_for, rdma_copy
+  if None in (nics:=[rdma_nic_for(Device[d], Device[min(devs)]) for d in devs]): return None
+  pair = (min(devs), max(devs))
+  return UOp(Ops.LINEAR, src=(rdma_copy(src, unwrap(nics[1]), pair, False), rdma_copy(dst, unwrap(nics[0]), pair, True)))
+
+def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
+  devs = [Device.canonicalize(to_tuple(b.device)[0]) for b in (dst, src)]
+  if any(d.startswith("RDMA") for d in devs): return None # over the nic
+  if not (device:=get_enqueue_dev(call)): return None
+
+  from tinygrad.runtime.ops_disk import is_disk_read
+  host, peer, usb_memcpys = host_of(device), peer_group(device), is_iface_usb(device)
+  mappable = HOST_DEVS | ({"NPY", "DISK"} if usb_memcpys else {"DISK"} if is_disk_read(call) else set()) # ops_disk stages it in the batch
+  if device != host and not all(peer_group(d) == peer or (d.split(":")[0] in mappable and host_of(d) == host) for d in devs):
+    stage = UOp.alloc(src.max_shape, src.dtype, device=host)
+    return UOp(Ops.LINEAR, src=(stage.store_call(src), dst.store_call(stage)))
+
+  for d in devs: Device.get_class(d)
+  if (ret:=Compiled.pm_prep.rewrite(call)) is not None or Device.target_for(device).get("copy", 1): return ret
+  # A kernel runs on its first buffer's device. For a push, slot 0 must be the source, not the destination.
+  push = device != devs[0]
+  args = (src, dst) if push else (dst, src)
+  out = UOp.param(1 if push else 0, dtypes.u8, dst.max_numel() * dst.dtype.itemsize, device=device)
+  inp = UOp.param(0 if push else 1, dtypes.u8, sz:=src.max_numel() * src.dtype.itemsize, device=device)
+  ast = out.index(r:=UOp.range(sz, 0, AxisType.WEAK)).store(inp.index(r).load()).end(r).sink(arg=KernelInfo())
+  return call.replace(src=(ast, *args))
+
+pm_insert_copy_staging = PatternMatcher([
+  (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), name="call", allow_any_len=True), split_rdma),
+  (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), name="call", allow_any_len=True), stage_copy),
+])
+
+def plan_linear(linear:UOp) -> UOp: return graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="plan calls")
+
 # **** compile linear
 
 def _validate(call:UOp, sink:UOp) -> UOp:
@@ -70,7 +119,7 @@ pm_beam = PatternMatcher([
 def hcq_compile(linear:UOp, profile:bool) -> UOp:
   if any(c.without_after.arg.hcq is not None for c in linear.src): return linear # compiled already
 
-  linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
+  linear = lower_and_compile(linear)
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
 
@@ -100,6 +149,6 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   if beam >= 1: ret = graph_rewrite(ret, pm_beam, ctx=beam, walk=True)
 
   # compile
-  ret = canonical_alloc_slots(hcq_compile(ret, profile))
+  ret = canonical_alloc_slots(hcq_compile(plan_linear(ret), profile))
   if cache and SCACHE and ret is not linear: schedule_cache[key] = ret if disk_key is None else srccache_put("linear_cache", disk_key, ret)
   return ret
