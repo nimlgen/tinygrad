@@ -42,7 +42,6 @@ def get_call_name(call:UOp, var_vals:dict[str, int]|None=None) -> str:
   if ast.op is Ops.PROGRAM: return ast.src[0].arg.name
   if ast.op is Ops.STORE: return colored(f"copy {_uop_sz_to_str(args[0]):>10}, {_dev_str(args[0]):>7s} <- {_dev_str(args[1]):7s}", "yellow")
   if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return colored(f"enc/dec {_uop_sz_to_str(args[0])}", "yellow")
-  if ast.op is Ops.NATIVE: return colored(ast.arg.code, "yellow")
   raise NotImplementedError("get_call_name is not implemented")
 
 def estimate_uop(call:UOp) -> Estimates:
@@ -104,7 +103,10 @@ def announce(slots:dict[str, UOp], num_queues:dict[str, int], dep:UOp) -> list[U
   bumped = [timeline(dev).after(dep).index(1).store(timeline_value(dev) + 1) for dev in slots]
   return bumped + [buf.after(dep).index(2 * num_queues[dev]).store(timeline_value(dev) + 1) for dev, buf in slots.items()]
 
-def ins(name:str, *src:UOp|int) -> UOp: return UOp.native(name).call(*[UOp.const(s, dtypes.u32) if isinstance(s, int) else s for s in src])
+def poll(buf:UOp, value:UOp) -> UOp:
+  x = buf.after(loop:=UOp.loop(next(UOp.unique_num))).index(0).load()
+  return x.backedge(loop, x < value)
+def copy_bytes(dst:UOp, src:UOp, n:int) -> UOp: return UOp.param(0, dtypes.u8, n).store(UOp.param(1, dtypes.u8, n)).call(dst, src)
 
 # **** patchers
 
@@ -212,10 +214,10 @@ class BatchCtx:
   def stamps(self, dev:str, tag:int) -> tuple[int, ...]: return (st:=len(self.queues[dev])+1+2*tag, st + 1) if self.profile else ()
 
 def _wait_ins(ctx:BatchCtx, waits:dict[tuple[str, str], int]) -> list[UOp]:
-  return [ins("wait", ctx.queue_signal(d, q), UOp.const(t + 1, dtypes.u64)) for (d, q), t in waits.items()]
+  return [poll(ctx.queue_signal(d, q), UOp.const(t + 1, dtypes.u64)) for (d, q), t in waits.items()]
 
 def _start_ins(ctx:BatchCtx, dev:str, queue:str) -> list[UOp]:
-  return [ins("wait", timeline(d), timeline_value(d)) for d in [dev, *sorted(ctx.peers.get((dev, queue), ()))]] + [ins("memory_barrier")]
+  return [poll(timeline(d), timeline_value(d)) for d in [dev, *sorted(ctx.peers.get((dev, queue), ()))]] + [UOp(Ops.BARRIER, arg="system")]
 
 def _build_queues(ctx:BatchCtx) -> dict[tuple[str, str], list[UOp]]:
   queue_of = [(dev, queue) for _, dev, queue in ctx.batch] # the (device, queue) of each call by tag
@@ -253,16 +255,17 @@ def _build_queues(ctx:BatchCtx) -> dict[tuple[str, str], list[UOp]]:
   signal_tags = {tag for waits in [*call_waits, *close_waits.values()] for tag in waits.values()}
 
   def ins_for_call(tag:int) -> list[UOp]:
-    (call, dev, queue), barrier = ctx.batch[tag], [ins("exec_barrier")] if tag in barriers else []
-    stamps = [ins("timestamp", ctx.slot(dev, i)) for i in ctx.stamps(dev, tag)]
-    signal = [ins("store", ctx.queue_signal(dev, queue), UOp.const(tag + 1, dtypes.u64))] if tag in signal_tags else []
-    return barrier + _wait_ins(ctx, call_waits[tag]) + [ins("memory_barrier")] * bool(call_waits[tag]) + stamps[:1] + [call] + stamps[1:] + signal
+    (call, dev, queue), barrier = ctx.batch[tag], [UOp(Ops.BARRIER)] if tag in barriers else []
+    stamps = [UOp.native("timestamp", dtype=dtypes.void).call(ctx.slot(dev, i)) for i in ctx.stamps(dev, tag)]
+    signal = [ctx.queue_signal(dev, queue).index(0).store(UOp.const(tag + 1, dtypes.u64))] if tag in signal_tags else []
+    fence = [UOp(Ops.BARRIER, arg="system")] if call_waits[tag] else []
+    return barrier + _wait_ins(ctx, call_waits[tag]) + fence + stamps[:1] + [call] + stamps[1:] + signal
 
   # wait for timeline accessing devices for the first time
   queues = {q: _start_ins(ctx, *q) if q in ctx.calls or not ctx.queues[q[0]] else [] for q in dedup(queue_of + list(closers.values()))}
   for q, tags in ctx.calls.items(): queues[q] += flatten(ins_for_call(t) for t in tags)
   # closers advance device timelines
-  for dev in ctx.queues: queues[closers[dev]] += _wait_ins(ctx, close_waits[dev]) + [ins("store", timeline(dev), timeline_value(dev) + 1)]
+  for dev in ctx.queues: queues[closers[dev]] += _wait_ins(ctx, close_waits[dev]) + [timeline(dev).index(0).store(timeline_value(dev) + 1)]
   return queues
 
 def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
@@ -311,54 +314,43 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
 
 # **** encode: queue programs become cmdbufs
 
-class HWQueue:
-  q_rewrite = PatternMatcher([
-    # rewrites from calls
-    (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), name="call", allow_any_len=True), lambda ctx, call, prg: ctx.exec(call, prg)),
-    (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
-     lambda ctx, dst, src: ctx.copy(dst, src, src.max_numel() * src.dtype.itemsize)),
-    (UPat(Ops.CALL, src=(UPat.native("encdec", name="s"),), name="c", allow_any_len=True), lambda ctx, c, s: ctx.encdec(c, s)),
+def pkt(*words:UOp|int, runs:UOp|None=None) -> UOp:
+  srcs, run = list[UOp](), bytearray()
+  for w in words:
+    if isinstance(w, int): run += struct.pack("I", truncate[dtypes.u32](w))
+    else: srcs, run = srcs + [UOp(Ops.BINARY, arg=bytes(run))] * bool(run) + [w], bytearray()
+  return UOp.native("pkt", runs).call(*srcs, *[UOp(Ops.BINARY, arg=bytes(run))] * bool(run))
 
-    # ins
-    (UPat(Ops.CALL, src=(UPat.native("copy"), UPat(name="dst"), UPat(name="src"), UPat(name="n"))),
-     lambda ctx, dst, src, n: ctx.copy(dst, src, n.val)),
-    (UPat(Ops.CALL, src=(UPat.native("memory_barrier"),), allow_any_len=True), lambda ctx: ctx.memory_barrier()),
-    (UPat(Ops.CALL, src=(UPat.native("exec_barrier"),)), lambda ctx: ctx.exec_barrier()),
-    (UPat(Ops.CALL, src=(UPat.native("wait"), UPat(name="dst"), UPat(name="val"))), lambda ctx, dst, val: ctx.wait(dst, val)),
-    (UPat(Ops.CALL, src=(UPat.native("timestamp"), UPat(name="dst"))), lambda ctx, dst: ctx.timestamp(dst)),
-    (UPat(Ops.CALL, src=(UPat.native("store"), UPat(name="dst"), UPat(name="val"))), lambda ctx, dst, val: ctx.signal(dst, val)),
-  ])
+def select(cmds:Sequence[UOp], pm:PatternMatcher, ctx:Any) -> list[UOp]:
+  pkts = []
+  for c in cmds:
+    if (ret:=pm.rewrite(c, ctx)) is None: raise RuntimeError(f"cannot lower {c.op} to queue packets:\n{c.render_uir()}")
+    pkts += ret
+  return pkts
 
-  def __init__(self, submit:UOp): # submit: sink(commands).call(queue).after(deps)
-    call, self.deps = submit.src[0], submit.src[1:]
-    self.lin, q = call.body, call.src[1]
-    self.devs, self.queue = (q.device,), q.arg.name
-    self.blob, self.patches = bytearray(), list[tuple[int, UOp]]()
+def emit(blob:bytearray, rows:list[tuple[int, UOp]], words:Sequence[UOp|int]):
+  for w in words:
+    if isinstance(w, int):
+      blob += struct.pack("I", truncate[dtypes.u32](w))
+      continue
+    c = w
+    while c.op is Ops.CAST: c = c.src[0]
+    if c.op is Ops.BINARY: blob += c.arg
+    elif c.op is not Ops.CONST:
+      rows.append((len(blob), w))
+      blob += bytes(w.dtype.itemsize)
+    else: blob += struct.pack(unwrap(w.dtype.fmt), truncate[w.dtype](c.val))
 
-  def q(self, *words:UOp|int) -> int:
-    for w in words:
-      if isinstance(w, int): self.blob += struct.pack("I", truncate[dtypes.u32](w))
-      else:
-        c = w
-        while c.op is Ops.CAST: c = c.src[0]
-        if c.op is Ops.BINARY: self.blob += c.arg
-        elif c.op is not Ops.CONST:
-          self.patches.append((len(self.blob), w))
-          self.blob += bytes(w.dtype.itemsize)
-        else: self.blob += struct.pack(unwrap(w.dtype.fmt), truncate[w.dtype](c.val))
-    return len(self.blob)
+def assemble(pkts:Sequence[UOp]) -> tuple[bytes, list[tuple[int, UOp]]]:
+  blob, rows = bytearray(), list[tuple[int, UOp]]()
+  for p in pkts: emit(blob, rows, p.src[1:])
+  return bytes(blob), rows
 
-  def memory_barrier(self): pass # a copy queue has nothing to flush
-  def exec_barrier(self): pass
-  def submit(self, cmdbuf:UOp) -> UOp: raise NotImplementedError("queues need a submit")
-  def encode(self) -> UOp: return self.submit(encode_cmdbuf(self, self.lin)) # submit(linear) becomes submit(cmdbuf)
-
-def encode_cmdbuf(hq:HWQueue, lin:UOp|None=None, name:str="cmdbuf", device:str|tuple[str, ...]|None=None) -> UOp:
-  for u in lin.src if lin is not None else (): hq.q_rewrite.rewrite(u, ctx=hq) # the commands of the linear go to the stream
-  stream = bytes(hq.blob)
+def encode_cmdbuf(s:UOp, stream:bytes, rows:list[tuple[int, UOp]], name:str="cmdbuf", device:str|None=None) -> UOp:
+  q, deps = s.without_after.src[1], s.src[1:] if s.op is Ops.AFTER else ()
 
   # loop over pathes with the same value
-  rt, rest = partition(hq.patches, lambda p: p[0] % 4 == 0 and p[1].dtype.itemsize in (4, 8) and not _is_link_patch(p[1]))
+  rt, rest = partition(rows, lambda p: p[0] % 4 == 0 and p[1].dtype.itemsize in (4, 8) and not _is_link_patch(p[1]))
   uses = {w: [o for o, _ in grp] for w, grp in itertools.groupby(sorted(rt, key=lambda p: p[1].key), key=lambda p: p[1])}
   looped = {w: (at, UOp.range(len(at), next(UOp.unique_num))) for w, at in uses.items() if len(at) > 1}
   dwords = [(UOp(Ops.BINARY, arg=struct.pack(f"<{len(at)}I", *at)).bitcast(dtypes.u32).index(r).load() + 4 * k, (w >> 32 * k).cast(dtypes.u32))
@@ -369,12 +361,16 @@ def encode_cmdbuf(hq:HWQueue, lin:UOp|None=None, name:str="cmdbuf", device:str|t
   # nested linears (like kernargs) merge into a buffer per name, patched before the stream
   bufs = []
   for lname, ls in itertools.groupby(sorted(nested, key=lambda l: l.arg), key=lambda l: l.arg):
-    hq.blob, hq.patches = bytearray(), []
-    offs = {l: (hq.q(UOp(Ops.BINARY, arg=bytes(-len(hq.blob) % 128))), hq.q(*l.src)) for l in ls}
-    bufs.append((offs, encode_cmdbuf(hq, name=lname)))
+    blob, nrows, offs = bytearray(), list[tuple[int, UOp]](), {}
+    for l in ls:
+      blob += bytes(-len(blob) % 128)
+      start = len(blob)
+      emit(blob, nrows, l.src)
+      offs[l] = (start, len(blob))
+    bufs.append((offs, encode_cmdbuf(s, bytes(blob), nrows, name=lname)))
   views = {l: buf.without_after[o:e] for offs, buf in bufs for l, (o, e) in offs.items()}
 
-  buf = UOp.alloc((len(stream),), dtypes.u8, device=device or hq.devs[0], name=to_name(name, hq.queue)).after(*hq.deps)
+  buf = UOp.alloc((len(stream),), dtypes.u8, device=device or q.device, name=to_name(name, q.arg.name)).after(*deps)
   words = UOp.sink(*[w for _, w in patches]).substitute(views).src
   return patch(buf, list(zip([o for o, _ in patches], words)), stream).after(*[b for _, b in bufs])
 

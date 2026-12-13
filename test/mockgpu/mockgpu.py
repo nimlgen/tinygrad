@@ -4,7 +4,6 @@ from tinygrad.device import Compiled, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import UOp, UPat, Ops, PatternMatcher
 from tinygrad.runtime.support.system import FileIOInterface, System
-from tinygrad.codegen.hcq2 import HWQueue
 from tinygrad.runtime.autogen import libc
 from test.mockgpu.nv.nvdriver import NVDriver
 from test.mockgpu.amd.amddriver import AMDDriver
@@ -55,18 +54,14 @@ def kick_gpus(body:UOp, loop:UOp, cond:UOp) -> UOp|None: # each iteration of a s
 Compiled.pm_lower += PatternMatcher([(UPat(Ops.BACKEDGE, src=(UPat(name="body"), UPat(name="loop"), UPat(name="cond"))), kick_gpus)])
 
 # this links AMD emulator's kernel back to the original kernel
-def emit_kernel_info(ctx:HWQueue, prg:UOp) -> None:
-  from tinygrad.runtime.ops_amd import AMDComputeQueue, _amd_program_image
-  if isinstance(ctx, AMDComputeQueue):
-    from tinygrad.viz.serve import get_elf_section
-    name = prg.src[0].arg.name.encode() + b"\x00"
-    text = get_elf_section(prg.src[3].arg, ".text").header
-    text_size = text.sh_addr + text.sh_size - _amd_program_image(ctx.devs[0], prg.src[3].arg)[0].entry_point_offset
-    ctx.pkt3(ctx.pm4.PACKET3_NOP, *memoryview(name.ljust(round_up(len(name), 4), b"\x00")).cast("I"), text_size)
-
-HWQueue.q_rewrite = PatternMatcher([
-  (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), allow_any_len=True), emit_kernel_info),
-]) + HWQueue.q_rewrite
+def emit_kernel_info(ctx:tuple, call:UOp, prg:UOp) -> list[UOp]:
+  from tinygrad.runtime.ops_amd import pkt3, amd_exec, pm4, _amd_program_image
+  from tinygrad.viz.serve import get_elf_section
+  name = prg.src[0].arg.name.encode() + b"\x00"
+  text = get_elf_section(prg.src[3].arg, ".text").header
+  text_size = text.sh_addr + text.sh_size - _amd_program_image(ctx[0][0], prg.src[3].arg)[0].entry_point_offset
+  return pkt3(pm4.PACKET3_NOP, *memoryview(name.ljust(round_up(len(name), 4), b"\x00")).cast("I"), text_size) + amd_exec(ctx[0], ctx[1], call, prg)
+pm_mock_pm4 = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), name="call", allow_any_len=True), emit_kernel_info)])
 
 original_memoryview = builtins.memoryview
 class TrackedMemoryView:

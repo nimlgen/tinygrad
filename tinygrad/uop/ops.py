@@ -789,6 +789,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   unique_num = itertools.count(0)
 
   def getaddr(self, device=None) -> UOp:
+    if self.op is Ops.INDEX:
+      return (self.src[0].without_after.getaddr(device) + self.src[1].cast(dtypes.uint64) * self.src[0].dtype.itemsize).simplify()
     if self.without_after.op not in GroupOp.Defines|{Ops.SHRINK, Ops.BITCAST, Ops.MSTACK, Ops.MSELECT, Ops.LINEAR}: return self
     return UOp(Ops.GETADDR, src=(self,), arg=device or to_tuple(self.device)[0])
   @staticmethod
