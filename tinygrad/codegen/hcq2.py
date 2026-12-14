@@ -72,9 +72,9 @@ def make_program(prg:UOp, size:int, device:str) -> UOp:
   if PROFILE: Compiled.profile_events.append(ProfileProgramEvent(device, prg.src[0].arg.function_name, prg.src[3].arg, slot, prg.key))
   return UOp.alloc((size,), dtypes.u8, slot, device=device, name="program")
 
-def make_submit(*cmds:UOp, dev:str, queue:str, deps:tuple[UOp, ...]) -> UOp: # a submit calls its commands on a queue, after deps
-  kind = to_name(Device.get_class(dev).__name__[:-6], queue.split(":")[0], "submit") # nv_compute_submit: the backend matches the kind
-  q = UOp.param(0, dtypes.u8, 1, dev, name=queue) # the queue instance: its device and name
+def queue_param(dev:str, queue:str) -> UOp: return UOp.param(0, dtypes.u8, 1, dev, name=queue) # the queue instance: its device and name
+def make_submit(*cmds:UOp, q:UOp, deps:tuple[UOp, ...]) -> UOp: # a submit calls its commands on a queue, after deps
+  kind = to_name(Device.get_class(q.device).__name__[:-6], q.arg.name.split(":")[0], "submit") # nv_compute_submit: the backend matches the kind
   return UOp.sink(*cmds, arg=KernelInfo(kind)).call(q).after(*deps)
 
 @uopfunc
@@ -226,10 +226,11 @@ class DepsTracker:
 
 def enqueue_batch(batch:list[tuple[UOp, str, str]]) -> UOp: # (call, device, queue) per call
   tracker, subs = DepsTracker([(dev, queue) for _, dev, queue in batch]), list[UOp]()
+  qs = {q: queue_param(*q) for q in dedup(tracker.queue_of)}
   for tag, (c, dev, queue) in enumerate(batch):
     outs, ins = get_call_outs_ins(c)
     deps = tracker.access_resources([(s, k in outs or k not in ins) for k, s in enumerate(c.src[1:]) if s.addrspace is not AddrSpace.ALU], tag)
-    subs.append(make_submit(c, dev=dev, queue=queue, deps=tuple(subs[t] for t in deps)))
+    subs.append(make_submit(c, q=qs[dev, queue], deps=tuple(subs[t] for t in deps)))
   return UOp(Ops.LINEAR, src=tuple(subs))
 
 def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR of them stands where they were
@@ -312,7 +313,7 @@ def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
   # the host submits the queues one after another, behind the previous run of this batch
   fence = make_fence(slots, num_queues:={dev: len(qs) for dev, qs in queues.items()})
   submits:list[UOp] = []
-  for (dev, queue), cmds in lines.items(): submits.append(make_submit(*cmds, dev=dev, queue=queue, deps=(fence, *submits[-1:])))
+  for q, cmds in lines.items(): submits.append(make_submit(*cmds, q=queue_param(*q), deps=(fence, *submits[-1:])))
   sink = UOp.sink(submits[-1], *announce(slots, num_queues, submits[-1]), arg=KernelInfo("hcq_submit", estimates=Estimates(), optimized=True))
 
   # per call metadata
