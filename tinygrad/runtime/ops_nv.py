@@ -2,7 +2,7 @@ from __future__ import annotations
 import os, ctypes, contextlib, re, functools, mmap, struct, array, itertools
 from typing import Any
 from dataclasses import dataclass, replace
-from tinygrad.codegen.hcq2 import HWQueue, patch, to_name, make_submit, timeline, HCQInfo, lower_call
+from tinygrad.codegen.hcq2 import HWQueue, patch, to_name, make_submit, queue_param, timeline, HCQInfo, lower_call
 from tinygrad.codegen.hcq2 import layout_args, make_program, poll, get_call_kernel_args, get_call_arg_uops
 from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, MAP_FIXED
@@ -694,7 +694,7 @@ class NVDevice(Compiled):
     tl = timeline(self.device)
     value = tl.index(1).load()
     submit = make_submit(poll(tl, value), UOp(Ops.BINARY, arg=array.array('I', cmds).tobytes()), tl.index(0).store(value + 1),
-                         dev=self.device, queue=queue, deps=(tl,))
+                         q=queue_param(self.device, queue), deps=(tl,))
     call = UOp.sink(tl.after(submit).index(1).store(value + 1), arg=KernelInfo("nv_setup")).call(hcq=HCQInfo((self.device,)))
     linear = lower_and_compile(UOp(Ops.LINEAR, src=(unwrap(lower_call(call)),)))
     run_linear(link_linear(linear), jit=True, update_stats=False, wait=True)
