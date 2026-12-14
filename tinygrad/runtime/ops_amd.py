@@ -410,7 +410,8 @@ class AMDComputeQueue(HWQueue):
 
     prog_addr = lib.getaddr(self.devs) + data.entry_point_offset
     args_addr = self.kernargs(call, prg, data)
-    scratch_addr = UOp.extern((data.private_segment_size,), dtypes.uint8, self.devs[0], "scratch").getaddr(self.devs)
+    if data.private_segment_size or data.enable_private_segment_sgpr:
+      scratch_addr = UOp.extern((data.private_segment_size,), dtypes.uint8, self.devs[0], "scratch").getaddr(self.devs)
 
     user_regs:list = []
     if data.enable_private_segment_sgpr: user_regs = [scratch_addr | (1 << 63), 0xffffffff, 0x20c14000]
