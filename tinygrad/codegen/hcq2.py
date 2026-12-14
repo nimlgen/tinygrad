@@ -6,7 +6,7 @@ from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, A
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
 from tinygrad.device import is_iface_usb, peer_group, host_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
-from tinygrad.uop.ops import pm_renumber_slots, sint_to_uop, AxisType
+from tinygrad.uop.ops import pm_renumber_slots, AxisType
 from tinygrad.dtype import dtypes, AddrSpace, truncate
 from tinygrad.renderer import Estimates, TinyELF
 from tinygrad.runtime.support.c import Struct
@@ -118,7 +118,9 @@ def _is_link_patch(w:UOp) -> bool:
 def patch(buf:UOp, rows:Sequence[tuple[int|UOp, UOp]], blob:bytes|None=None) -> UOp:
   # group into stacks based on dtype, alignment, is_link (rt/lt can't share a store) and ranges (a ranged offset is a loop)
   groups:dict[tuple, list[tuple[int|UOp, UOp]]] = defaultdict(list)
-  for o, w in rows: groups[(w.dtype, (u:=sint_to_uop(o)).vmin % w.dtype.itemsize, _is_link_patch(w), tuple(u.ranges))].append((o, w))
+  for o, w in rows:
+    phase, rngs = (o % w.dtype.itemsize, ()) if isinstance(o, int) else (o.vmin % w.dtype.itemsize, tuple(o.ranges))
+    groups[(w.dtype, phase, _is_link_patch(w), rngs)].append((o, w))
 
   # a link patch writes the bare buffer after the blob, a runtime patch writes it after its deps
   dep = [buf.without_after.store(UOp(Ops.BINARY, arg=blob).bitcast(buf.dtype))] if blob is not None else []
