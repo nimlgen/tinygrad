@@ -309,7 +309,7 @@ def smu_init_hw(bus:UOp, adev) -> UOp:
 def smu_is_smu_alive(bus:UOp, adev) -> UOp:
   bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_GetSmuVersion, 0, timeout=100, suppress=True))
   bus, resp = RREG32(bus, adev.mmMP1_SMN_C2PMSG_90)
-  return am_out(bus, 1, resp != 0).sink()
+  return am_out(bus, 1, resp.ne(0)).sink()
 
 @uopfunc
 def smu_mode1_reset(bus:UOp, adev) -> UOp:
@@ -351,7 +351,7 @@ def smu_set_clocks(bus:UOp, adev, level:int|None) -> UOp:
     clocks.append((clck, cnt, val))
 
   for clck, cnt, val in clocks:
-    live = UOp.range((cnt != 0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
+    live = UOp.range(cnt.ne(0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
     then = bus.after(live)
     then = then.after(smu_send_msg(then, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMinByFreq, clck << 16 | val, timeout=20, suppress=True))
     if adev.ip_ver[am.GC_HWIP] >= (10,0,0): then = then.after(smu_send_msg(then, adev, adev.smu.smu_mod.PPSMC_MSG_SetSoftMaxByFreq, clck << 16 | val))
@@ -811,7 +811,7 @@ def psp_init_hw(bus:UOp, adev) -> UOp:
 
 def psp_is_sos_alive(bus:UOp, adev) -> tuple[UOp, UOp]:
   bus, sos = RREG32(bus, adev.reg(f"{adev.psp.reg_pref}_81"))
-  return bus, sos != 0x0
+  return bus, sos.ne(0)
 
 def psp_wait_for_bootloader(bus:UOp, adev) -> UOp:
   return wait_cond(bus, adev, lambda bus: RREG32(bus, adev.reg(f"{adev.psp.reg_pref}_35")), mask=0x80000000, value=0x80000000, msg="BL not ready")
@@ -846,7 +846,7 @@ def psp_tmr_init(bus:UOp, adev) -> UOp:
 def psp_ring_create(bus:UOp, adev) -> UOp:
   # If the ring is already created, destroy it
   bus, ring = RREG32(bus, adev.reg(f"{adev.psp.reg_pref}_71"))
-  live = UOp.range((ring != 0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
+  live = UOp.range(ring.ne(0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
   then = WREG32(bus.after(live), adev.reg(f"{adev.psp.reg_pref}_64"), am.GFX_CTRL_CMD_ID_DESTROY_RINGS)
 
   # There might be handshake issue with hardware which needs delay
@@ -871,7 +871,7 @@ def psp_ring_submit(bus:UOp, adev, cmd:am.struct_psp_gfx_cmd_resp, rows=()) -> U
   msg = am.struct_psp_gfx_rb_frame(fence_value=0,
     cmd_buf_addr_lo=lo32(adev.paddr2mc(adev.psp.cmd_paddr)), cmd_buf_addr_hi=hi32(adev.paddr2mc(adev.psp.cmd_paddr)),
     fence_addr_lo=lo32(adev.paddr2mc(adev.psp.fence_paddr)), fence_addr_hi=hi32(adev.paddr2mc(adev.psp.fence_paddr)))
-  fence_value = [(am.struct_psp_gfx_rb_frame.fence_value.offset, prev_wptr + 1)]
+  fence_value = [(getattr(am.struct_psp_gfx_rb_frame, 'fence_value').offset, prev_wptr + 1)]
 
   bus = am_memcpy(bus, adev, adev.rvram, adev.psp.cmd_paddr, bytes(cmd), rows)
   bus = am_memcpy(bus, adev, adev.rvram, adev.psp.ring_paddr + i64(prev_wptr) * 4, bytes(msg), fence_value)
@@ -883,8 +883,8 @@ def psp_ring_submit(bus:UOp, adev, cmd:am.struct_psp_gfx_cmd_resp, rows=()) -> U
                   msg="sOS ring not responding")
 
   resp = adev.psp.cmd_paddr + am.struct_psp_gfx_cmd_resp.resp.offset
-  bus, status = am_load(bus, adev.rvram, resp + am.struct_psp_gfx_resp.status.offset)
-  return am_fail(bus, adev, status != 0, RuntimeError(f"PSP command failed {cmd.cmd_id}"))
+  bus, status = am_load(bus, adev.rvram, resp + getattr(am.struct_psp_gfx_resp, 'status').offset)
+  return am_fail(bus, adev, status.ne(0), RuntimeError(f"PSP command failed {cmd.cmd_id}"))
 
 def psp_load_ip_fw_cmd(bus:UOp, adev, fw_types:list[int], fw_bytes:memoryview) -> UOp:
   bus = psp_prep_msg1(bus, adev, fw_bytes)
@@ -905,7 +905,7 @@ def psp_tmr_load_cmd(bus:UOp, adev) -> UOp:
   cmd.cmd.cmd_setup_tmr.buf_phy_addr_hi, cmd.cmd.cmd_setup_tmr.buf_phy_addr_lo = data64(buf_phy_addr)
   cmd.cmd.cmd_setup_tmr.system_phy_addr_hi, cmd.cmd.cmd_setup_tmr.system_phy_addr_lo = data64(tmr_paddr)
   cmd.cmd.cmd_setup_tmr.bitfield.virt_phy_addr = 1
-  buf_size = am.struct_psp_gfx_cmd_resp.cmd.offset + am.struct_psp_gfx_cmd_setup_tmr.buf_size.offset
+  buf_size = am.struct_psp_gfx_cmd_resp.cmd.offset + getattr(am.struct_psp_gfx_cmd_setup_tmr, 'buf_size').offset
   return psp_ring_submit(bus, adev, cmd, [(buf_size, bus.index(8 + 2).load().cast(dtypes.uint32))] if adev.psp.tmr_paddr else [])
 
 def psp_load_toc_cmd(bus:UOp, adev, toc_size:int) -> tuple[UOp, UOp]:
@@ -914,7 +914,7 @@ def psp_load_toc_cmd(bus:UOp, adev, toc_size:int) -> tuple[UOp, UOp]:
   cmd.cmd.cmd_load_toc.toc_size = toc_size
   bus = psp_ring_submit(bus, adev, cmd)
   resp = adev.psp.cmd_paddr + am.struct_psp_gfx_cmd_resp.resp.offset
-  return am_load(bus, adev.rvram, resp + am.struct_psp_gfx_resp.tmr_size.offset)
+  return am_load(bus, adev.rvram, resp + getattr(am.struct_psp_gfx_resp, 'tmr_size').offset)
 
 def psp_spatial_partition_cmd(bus:UOp, adev, mode) -> UOp:
   cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_SRIOV_SPATIAL_PART)
