@@ -2,7 +2,7 @@ import struct
 from tinygrad.renderer import tc, Renderer
 from tinygrad.renderer.cstyle import HIPRenderer, create_non_native_float_pats, pm_manual_bf16_cast, fp8_index, amd_fp8s
 from tinygrad.codegen.decomp.transcendental import xexp2, xlog2
-from tinygrad.uop.ops import UOp, PatternMatcher, UPat, Ops, GroupOp, range_str
+from tinygrad.uop.ops import UOp, PatternMatcher, UPat, Ops, GroupOp, NativeInfo, range_str
 from tinygrad.dtype import dtypes, float_to_fp8, DType, truncate, AddrSpace
 from tinygrad.helpers import prod, Target
 
@@ -149,6 +149,9 @@ base_rewrite = PatternMatcher([
   (UPat(Ops.BARRIER), lambda ctx: "  fence seq_cst"),
 
   # calls
+  (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, arg=NativeInfo(None)), UPat.var("fn")), allow_any_len=True, name="x"), lambda ctx,x,fn:
+   f"  {ctx[x]}_fn = inttoptr i64 {ctx[fn]} to ptr\n"
+   f"  {'' if x.dtype == dtypes.void else ctx[x] + ' = '}call {ldt(x.dtype)} {ctx[x]}_fn({', '.join(f'{lparam(y)} {ctx[y]}' for y in x.src[2:])})"),
   (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx,x,f:
    f"  {'' if x.dtype == dtypes.void else ctx[x] + ' = '}call {ldt(x.dtype)} @{f.arg.code}({', '.join(f'{lparam(y)} {ctx[y]}' for y in x.src[1:])})"),
 ])
@@ -229,7 +232,7 @@ class CPULLVMRenderer(LLVMRenderer):
   def render(self, uops: list[UOp]) -> str: return "\n".join((k:=self._render_kernel(uops))[0] + (k[1], self._render_footer(uops)))
   def _render_footer(self, uops: list[UOp]) -> str:
     decls = {x.body.arg.code: f"declare {ldt(x.dtype)} @{x.body.arg.code}({', '.join(map(lparam, x.src[1:]))})"
-             for x in uops if x.op is Ops.CALL and x.body.op is Ops.NATIVE}
+             for x in uops if x.op is Ops.CALL and x.body.op is Ops.NATIVE and x.body.arg.code is not None}
     decls |= {x.body.src[0].arg.function_name: f"declare void @{x.body.src[0].arg.function_name}({', '.join(map(lparam, x.body.arg.params))})"
               for x in uops if x.op is Ops.CALL and x.body.op is Ops.PROGRAM}
     blobs = {x.key: f"@bin_{x.key.hex()} = private constant [{len(x.arg)} x i8] c\"" + "".join("\\%02X" % b for b in x.arg) + '", align 16'
