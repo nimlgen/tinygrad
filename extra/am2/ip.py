@@ -45,27 +45,27 @@ def am_memcpy(bus:UOp, adev, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: 
 
 def am_out(bus:UOp, i:int, val:UOp) -> UOp: return bus.after(bus.index(8 + i).store(val.cast(dtypes.uint64))) # a number for python
 
-def am_rreg(bus:UOp, adev, reg:int, inst=0, direct=False) -> tuple[UOp, UOp]: # AMDev.rreg
+def am_rreg(bus:UOp, adev, reg:int) -> tuple[UOp, UOp]: # AMDev.rreg
   if reg >= len(adev.mmio): return RREG32_PCIE(bus, adev, reg)
   return am_load(bus, adev.rmmio, reg * 4)
 
-def am_wreg(bus:UOp, adev, reg:UOp|int, val:UOp|int, inst=0, direct=False) -> UOp: # AMDev.wreg. a register read from another is a UOp
+def am_wreg(bus:UOp, adev, reg:UOp|int, val:UOp|int) -> UOp: # AMDev.wreg. a register read from another is a UOp
   if isinstance(reg, int) and reg >= len(adev.mmio): return WREG32_PCIE(bus, adev, reg, val)
   return am_store(bus, adev.rmmio, i64(reg) * 4, u32(val))
 
-def RREG32(bus:UOp, reg, inst=0, direct=False) -> tuple[UOp, UOp]: return am_rreg(bus, reg.adev, reg.addr[inst], inst, direct) # reg.read
+def RREG32(bus:UOp, reg, inst=0) -> tuple[UOp, UOp]: return am_rreg(bus, reg.adev, reg.addr[inst]) # reg.read
 
-def WREG32(bus:UOp, reg, _am_val:UOp|int=0, inst=0, direct=False, **kwargs) -> UOp: # reg.write. a field can be a value of the program
+def WREG32(bus:UOp, reg, _am_val:UOp|int=0, inst=0, **kwargs) -> UOp: # reg.write. a field can be a value of the program
   val = functools.reduce(operator.or_, (v << reg.fields[k][0] for k, v in kwargs.items()), _am_val)
-  return am_wreg(bus, reg.adev, reg.addr[inst], val, inst, direct)
+  return am_wreg(bus, reg.adev, reg.addr[inst], val)
 
 def WREG32_FIELD(bus:UOp, reg, inst=0, **kwargs) -> UOp: # reg.update
   bus, val = RREG32(bus, reg, inst)
   return WREG32(bus, reg, val & (~reg.fields_mask(*kwargs.keys()) & 0xffffffff), inst, **kwargs)
 
-def WREG32_PAIR(bus:UOp, adev, reg_base:str, lo_suffix:str, hi_suffix:str, val:int, inst=0, direct=False) -> UOp: # AMDev.wreg_pair
-  bus = WREG32(bus, adev.reg(f"{reg_base}{lo_suffix}"), lo32(val), inst, direct)
-  return WREG32(bus, adev.reg(f"{reg_base}{hi_suffix}"), hi32(val), inst, direct)
+def WREG32_PAIR(bus:UOp, adev, reg_base:str, lo_suffix:str, hi_suffix:str, val:int, inst=0) -> UOp: # AMDev.wreg_pair
+  bus = WREG32(bus, adev.reg(f"{reg_base}{lo_suffix}"), lo32(val), inst)
+  return WREG32(bus, adev.reg(f"{reg_base}{hi_suffix}"), hi32(val), inst)
 
 def RREG32_PCIE(bus:UOp, adev, reg:int) -> tuple[UOp, UOp]:
   bus = WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_INDEX"), reg * 4)
@@ -506,7 +506,7 @@ def gfx_setup_ring(bus:UOp, adev, ring_addr:int, ring_size:int, rptr_addr:int, w
 
     mqd_st_mv = to_mv(ctypes.addressof(mqd_struct), ctypes.sizeof(mqd_struct)).cast('I')
     for i, reg in enumerate(range(adev.regCP_MQD_BASE_ADDR.addr[xcc], adev.regCP_HQD_PQ_WPTR_HI.addr[xcc] + 1)):
-      bus = am_wreg(bus, adev, reg, mqd_st_mv[0x80 + i], inst=xcc)
+      bus = am_wreg(bus, adev, reg, mqd_st_mv[0x80 + i])
     bus = WREG32(bus, adev.regCP_HQD_ACTIVE, 0x1, inst=xcc)
 
     bus = gmc_flush_hdp(bus, adev)
