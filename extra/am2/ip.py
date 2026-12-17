@@ -27,19 +27,19 @@ def am_peek(mem:UOp, i:UOp, out:UOp) -> UOp: # a volatile read
   return out.index(0).store(mem.index(i).load()).sink()
 
 def am_store(bus:UOp, mem:UOp, off:UOp|int, val:UOp) -> UOp: # the bus after a write to device memory at a byte offset
-  return bus.after(am_poke(mem.after(bus).bitcast(val.dtype), i64(off) // val.dtype.itemsize, val, bus))
+  return bus.without_after.after(am_poke(mem.after(bus).bitcast(val.dtype), i64(off) // val.dtype.itemsize, val, bus))
 
 def am_load(bus:UOp, mem:UOp, off:UOp|int, dt:DType=dtypes.uint32) -> tuple[UOp, UOp]: # the bus after a read, and what was read
   slot = UOp.placeholder((1,), dt, addrspace=AddrSpace.REG)
-  bus = bus.after(am_peek(mem.after(bus).bitcast(dt), i64(off) // dt.itemsize, slot.index(0)))
+  bus = bus.without_after.after(am_peek(mem.after(bus).bitcast(dt), i64(off) // dt.itemsize, slot.index(0)))
   return bus, slot.after(bus).index(0).load()
 
 def am_memcpy(bus:UOp, adev, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows: words the program fills in
   n = len(data:=data.ljust(round_up(len(data), 4), b'\0'))
   src = patch(UOp.alloc((n,), dtypes.uint8, device=adev.cpu, name="am_data"), rows, data).index(0)
-  return bus.after(ccall(libc.memcpy, mem.after(bus).index(i64(off)), src, u64(n)))
+  return bus.without_after.after(ccall(libc.memcpy, mem.after(bus).index(i64(off)), src, u64(n)))
 
-def am_out(bus:UOp, i:int, val:UOp) -> UOp: return bus.after(bus.index(8 + i).store(val.cast(dtypes.uint64))) # a number for python
+def am_out(bus:UOp, i:int, val:UOp) -> UOp: return bus.without_after.after(bus.index(8 + i).store(val.cast(dtypes.uint64))) # a number for python
 
 def am_rreg(bus:UOp, adev, reg:int) -> tuple[UOp, UOp]: # AMDev.rreg
   if reg < len(adev.mmio): return am_load(bus, adev.rmmio, reg * 4)
@@ -72,11 +72,11 @@ def WREG32_PCIE_EXT(bus:UOp, adev, reg:int, val:int, aid:int=0) -> UOp:
   bus = WREG32(bus, adev.reg("regBIF_BX0_PCIE_DATA2"), val)
   return WREG32(bus, adev.reg("regBIF_BX0_PCIE_INDEX2_HI"), 0) if hi32(reg_addr) > 0 else bus
 
-def sleep(bus:UOp, seconds:float) -> UOp: return bus.after(ccall(libc.usleep, UOp.const(int(seconds * 1e6), dtypes.uint32).after(bus)))
+def sleep(bus:UOp, seconds:float) -> UOp: return bus.without_after.after(ccall(libc.usleep, UOp.const(int(seconds * 1e6), dtypes.uint32).after(bus)))
 
 def am_fail(bus:UOp, adev, cond:UOp, error:Exception) -> UOp: # if cond the program failed: python raises the first error of a program
   adev.errors.append(error)
-  return bus.after(bus.index(UOp.const(5).valid(bus.index(5).load().eq(0))).store(cond.cast(dtypes.uint64) * len(adev.errors)))
+  return bus.without_after.after(bus.index(UOp.const(5).valid(bus.index(5).load().eq(0))).store(cond.cast(dtypes.uint64) * len(adev.errors)))
 
 def wait_cond(bus:UOp, adev, cb, mask:int|None=None, value:UOp|int|bool=True, timeout_ms:int=10000, msg:str|None="") -> UOp: # None: may time out
   start, miss = get_time_ms(bus), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
@@ -84,7 +84,7 @@ def wait_cond(bus:UOp, adev, cb, mask:int|None=None, value:UOp|int|bool=True, ti
   polled, val = cb(bus.after(loop))
   polled = miss.after(polled).index(0).store((val if mask is None else val & mask) != value)
   alive = bus.after(polled).index(5).load().eq(0) & (get_time_ms(polled) - start < timeout_ms)
-  bus = bus.after(polled.backedge(loop, miss.after(polled).index(0).load() & alive))
+  bus = bus.without_after.after(polled.backedge(loop, miss.after(polled).index(0).load() & alive))
   if msg is None: return bus
   return am_fail(bus, adev, miss.after(bus).index(0).load(), TimeoutError(f"{msg}. Timed out after {timeout_ms} ms"))
 
