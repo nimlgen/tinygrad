@@ -2,7 +2,7 @@ from __future__ import annotations
 import ctypes, dataclasses, functools, operator
 from typing import Literal, Iterable
 from tinygrad.uop.ops import UOp, Ops, uopfunc
-from tinygrad.dtype import dtypes, DType, AddrSpace
+from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbits, round_up, getenv
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.autogen.am import am
@@ -29,9 +29,9 @@ def am_peek(mem:UOp, i:UOp, out:UOp) -> UOp: # a volatile read
 def am_store(bus:UOp, mem:UOp, off:UOp|int, val:UOp) -> UOp: # the bus after a write to device memory at a byte offset
   return bus.without_after.after(am_poke(mem.after(bus).bitcast(val.dtype), i64(off) // val.dtype.itemsize, val, bus))
 
-def am_load(bus:UOp, mem:UOp, off:UOp|int, dt:DType=dtypes.uint32) -> tuple[UOp, UOp]: # the bus after a read, and what was read
-  slot = UOp.placeholder((1,), dt, addrspace=AddrSpace.REG)
-  bus = bus.without_after.after(am_peek(mem.after(bus).bitcast(dt), i64(off) // dt.itemsize, slot.index(0)))
+def am_load(bus:UOp, mem:UOp, off:UOp|int) -> tuple[UOp, UOp]: # the bus after a read of a word, and what was read
+  slot = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+  bus = bus.without_after.after(am_peek(mem.after(bus).bitcast(dtypes.uint32), i64(off) // 4, slot.index(0)))
   return bus, slot.after(bus).index(0).load()
 
 def am_memcpy(bus:UOp, adev, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows: words the program fills in
@@ -39,23 +39,20 @@ def am_memcpy(bus:UOp, adev, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: 
   src = patch(UOp.alloc((n,), dtypes.uint8, device=adev.cpu, name="am_data"), rows, data).index(0)
   return bus.without_after.after(ccall(libc.memcpy, mem.after(bus).index(i64(off)), src, u64(n)))
 
-def am_out(bus:UOp, i:int, val:UOp) -> UOp: return bus.without_after.after(bus.index(8 + i).store(val.cast(dtypes.uint64))) # a number for python
+def am_out(bus:UOp, i:int, val:UOp|int) -> UOp: return bus.without_after.after(bus.index(8 + i).store(u64(val))) # a number for python
 
-def am_rreg(bus:UOp, adev, reg:int) -> tuple[UOp, UOp]: # AMDev.rreg
-  if reg < len(adev.mmio): return am_load(bus, adev.rmmio, reg * 4)
-  bus = WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_INDEX"), reg * 4)
+def RREG32(bus:UOp, reg, inst=0) -> tuple[UOp, UOp]: # reg.read
+  adev, addr = reg.adev, reg.addr[inst]
+  if addr < len(adev.mmio): return am_load(bus, adev.rmmio, addr * 4)
+  bus = WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_INDEX"), addr * 4)
   return RREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_DATA"))
 
-def am_wreg(bus:UOp, adev, reg:UOp|int, val:UOp|int) -> UOp: # AMDev.wreg. a register read from another is a UOp
-  if isinstance(reg, UOp) or reg < len(adev.mmio): return am_store(bus, adev.rmmio, i64(reg) * 4, u32(val))
-  bus = WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_INDEX"), reg * 4)
-  return WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_DATA"), val)
-
-def RREG32(bus:UOp, reg, inst=0) -> tuple[UOp, UOp]: return am_rreg(bus, reg.adev, reg.addr[inst]) # reg.read
-
 def WREG32(bus:UOp, reg, _am_val:UOp|int=0, inst=0, **kwargs) -> UOp: # reg.write. a field can be a value of the program
+  adev, addr = reg.adev, reg.addr[inst]
   val = functools.reduce(operator.or_, (v << reg.fields[k][0] for k, v in kwargs.items()), _am_val)
-  return am_wreg(bus, reg.adev, reg.addr[inst], val)
+  if addr < len(adev.mmio): return am_store(bus, adev.rmmio, addr * 4, u32(val))
+  bus = WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_INDEX"), addr * 4)
+  return WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_DATA"), val)
 
 def WREG32_FIELD(bus:UOp, reg, inst=0, **kwargs) -> UOp: # reg.update
   bus, val = RREG32(bus, reg, inst)
@@ -201,7 +198,7 @@ def gmc_init_hw(bus:UOp, adev) -> UOp: return gmc_init_hub(bus, adev, "MM", inst
 
 def gmc_flush_hdp(bus:UOp, adev) -> UOp:
   bus, reg = RREG32(bus, adev.reg("regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL"))
-  return am_wreg(bus, adev, reg // 4, 0x0)
+  return am_store(bus, adev.rmmio, reg, u32(0))
 
 @uopfunc
 def gmc_flush_tlb(bus:UOp, adev, ip:Literal["MM", "GC"], vmid, flush_type=0) -> UOp:
@@ -494,13 +491,14 @@ def gfx_setup_ring(bus:UOp, adev, ring_addr:int, ring_size:int, rptr_addr:int, w
     bus = am_memcpy(bus, adev, adev.rvram, adev.gfx.mqd_paddr[queue] + 0x1000*xcc, bytes(mqd_struct))
 
     mqd_st_mv = to_mv(ctypes.addressof(mqd_struct), ctypes.sizeof(mqd_struct)).cast('I')
-    for i, reg in enumerate(range(adev.regCP_MQD_BASE_ADDR.addr[xcc], adev.regCP_HQD_PQ_WPTR_HI.addr[xcc] + 1)):
-      bus = am_wreg(bus, adev, reg, mqd_st_mv[0x80 + i])
+    mqd_base = adev.regCP_MQD_BASE_ADDR
+    for i in range(adev.regCP_HQD_PQ_WPTR_HI.offset - mqd_base.offset + 1):
+      bus = WREG32(bus, dataclasses.replace(mqd_base, offset=mqd_base.offset + i), mqd_st_mv[0x80 + i], inst=xcc)
     bus = WREG32(bus, adev.regCP_HQD_ACTIVE, 0x1, inst=xcc)
 
     bus = gmc_flush_hdp(bus, adev)
     bus = gfx_grbm_select(bus, adev, inst=xcc)
-  return am_out(bus, 1, u64(doorbell)).sink()
+  return am_out(bus, 1, doorbell).sink()
 
 @uopfunc
 def gfx_set_clockgating_state(bus:UOp, adev) -> UOp:
@@ -754,7 +752,7 @@ def sdma_setup_ring(bus:UOp, adev, ring_addr:int, ring_size:int, rptr_addr:int, 
     **({f'{adev.sdma.sdma_name.lower()}_wptr_poll_enable':1} if adev.ip_ver[am.SDMA0_HWIP][:2]!=(4,4) else {}),
     rb_vmid=0, rptr_writeback_enable=1, rptr_writeback_timer=4, rb_enable=1, rb_priv=1, rb_size=(ring_size//4).bit_length()-1, inst=inst)
   bus = WREG32_FIELD(bus, adev.reg(f"{reg}_IB_CNTL"), ib_enable=1, inst=inst)
-  return am_out(bus, 1, u64(doorbell)).sink()
+  return am_out(bus, 1, doorbell).sink()
 
 # **** psp
 
@@ -839,7 +837,7 @@ def psp_bootloader_load_component(bus:UOp, adev, fw:int, compid:int) -> UOp:
   return psp_wait_for_bootloader(bus, adev) if compid != am.PSP_BL__LOAD_SOSDRV else bus
 
 def psp_tmr_init(bus:UOp, adev) -> UOp:
-  if adev.partial_boot: tmr_size = u32(adev.reg("regSCRATCH_REG5").read())
+  if adev.partial_boot: tmr_size = adev.reg("regSCRATCH_REG5").read()
   else:
     # Load TOC and calculate TMR size
     bus = psp_prep_msg1(bus, adev, fwm:=adev.fw.sos_fw[am.PSP_FW_TYPE_PSP_TOC])
