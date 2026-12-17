@@ -491,9 +491,8 @@ def gfx_setup_ring(bus:UOp, adev, ring_addr:int, ring_size:int, rptr_addr:int, w
     bus = am_memcpy(bus, adev, adev.rvram, adev.gfx.mqd_paddr[queue] + 0x1000*xcc, bytes(mqd_struct))
 
     mqd_st_mv = to_mv(ctypes.addressof(mqd_struct), ctypes.sizeof(mqd_struct)).cast('I')
-    mqd_base = adev.regCP_MQD_BASE_ADDR
-    for i in range(adev.regCP_HQD_PQ_WPTR_HI.offset - mqd_base.offset + 1):
-      bus = WREG32(bus, dataclasses.replace(mqd_base, offset=mqd_base.offset + i), mqd_st_mv[0x80 + i], inst=xcc)
+    for i, reg in enumerate(range(adev.regCP_MQD_BASE_ADDR.addr[xcc], adev.regCP_HQD_PQ_WPTR_HI.addr[xcc] + 1)):
+      bus = am_store(bus, adev.rmmio, reg * 4, u32(mqd_st_mv[0x80 + i]))
     bus = WREG32(bus, adev.regCP_HQD_ACTIVE, 0x1, inst=xcc)
 
     bus = gmc_flush_hdp(bus, adev)
