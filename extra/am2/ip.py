@@ -958,7 +958,7 @@ def psp_rlc_autoload_cmd(bus:UOp, adev) -> UOp:
 @uopfunc
 def am_reset(bus:UOp, adev) -> UOp:
   # Quiesce first: mode1 reset over live engines can wedge the GPU until power cycled.
-  for quiesce in [gfx_fini_hw, gfx_halt_engines, sdma_halt_engines]: bus = bus.after(quiesce(bus, adev))
+  for quiesce in [gfx_halt_engines, sdma_halt_engines]: bus = bus.after(quiesce(bus, adev))
   bus = sleep(bus, 0.1)
   return bus.after(smu_mode1_reset(bus, adev)).sink()
 
