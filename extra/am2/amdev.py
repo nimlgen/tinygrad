@@ -259,11 +259,11 @@ class AMDev:
       link = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=struct.pack('2Q', *words).ljust(HOST_SIZE, b'\0'))
       Compiled.link_bufs[to_name(dev:=f"USB:{self.tag}", "usb_host")] = link
       self.bus, self.words = usb_host(dev)[:8 * 16].bitcast(dtypes.uint64), link.host.view(0, 8 * 16, fmt='Q')
-    self.rvram, self.rmmio = (self.mem(io) for io in (self.vram, self.mmio))
+    self.rvram, self.rmmio = self.mem(self.vram, "vram"), self.mem(self.mmio, "mmio")
 
-  def mem(self, io:MMIOInterface) -> UOp: # memory python mapped, as a program reaches it
+  def mem(self, io:MMIOInterface, name:str) -> UOp: # memory python mapped, as a program reaches it
     dev = f"USB:{self.tag}" if isinstance(io, USBMMIOInterface) else self.cpu
-    Compiled.link_bufs[name:=f"{self.tag}_mem{io.addr:x}"] = Buffer(self.cpu, io.nbytes, options=BufferSpec(external_ptr=io.addr, nolru=True))
+    Compiled.link_bufs[name:=f"{self.tag}_{name}"] = Buffer(self.cpu, io.nbytes, options=BufferSpec(external_ptr=io.addr, nolru=True))
     return UOp.extern((io.nbytes,), dtypes.uint8, dev, name)
 
   def run(self, fn, *args, cache=False, **kwargs): # a uop function of ip.py as a program, now. gives the numbers it left for python
