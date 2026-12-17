@@ -46,12 +46,14 @@ def am_memcpy(bus:UOp, adev, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: 
 def am_out(bus:UOp, i:int, val:UOp) -> UOp: return bus.after(bus.index(8 + i).store(val.cast(dtypes.uint64))) # a number for python
 
 def am_rreg(bus:UOp, adev, reg:int) -> tuple[UOp, UOp]: # AMDev.rreg
-  if reg >= len(adev.mmio): return RREG32_PCIE(bus, adev, reg)
-  return am_load(bus, adev.rmmio, reg * 4)
+  if reg < len(adev.mmio): return am_load(bus, adev.rmmio, reg * 4)
+  bus = WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_INDEX"), reg * 4)
+  return RREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_DATA"))
 
 def am_wreg(bus:UOp, adev, reg:UOp|int, val:UOp|int) -> UOp: # AMDev.wreg. a register read from another is a UOp
-  if isinstance(reg, int) and reg >= len(adev.mmio): return WREG32_PCIE(bus, adev, reg, val)
-  return am_store(bus, adev.rmmio, i64(reg) * 4, u32(val))
+  if isinstance(reg, UOp) or reg < len(adev.mmio): return am_store(bus, adev.rmmio, i64(reg) * 4, u32(val))
+  bus = WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_INDEX"), reg * 4)
+  return WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_DATA"), val)
 
 def RREG32(bus:UOp, reg, inst=0) -> tuple[UOp, UOp]: return am_rreg(bus, reg.adev, reg.addr[inst]) # reg.read
 
@@ -66,14 +68,6 @@ def WREG32_FIELD(bus:UOp, reg, inst=0, **kwargs) -> UOp: # reg.update
 def WREG32_PAIR(bus:UOp, adev, reg_base:str, lo_suffix:str, hi_suffix:str, val:int, inst=0) -> UOp: # AMDev.wreg_pair
   bus = WREG32(bus, adev.reg(f"{reg_base}{lo_suffix}"), lo32(val), inst)
   return WREG32(bus, adev.reg(f"{reg_base}{hi_suffix}"), hi32(val), inst)
-
-def RREG32_PCIE(bus:UOp, adev, reg:int) -> tuple[UOp, UOp]:
-  bus = WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_INDEX"), reg * 4)
-  return RREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_DATA"))
-
-def WREG32_PCIE(bus:UOp, adev, reg:int, val:UOp|int) -> UOp:
-  bus = WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_INDEX"), reg * 4)
-  return WREG32(bus, adev.reg("regBIF_BX_PF0_RSMU_DATA"), val)
 
 def WREG32_PCIE_EXT(bus:UOp, adev, reg:int, val:int, aid:int=0) -> UOp:
   reg_addr = reg * 4 + ((((aid & 0b11) << 32) | (1 << 34)) if aid > 0 else 0)
