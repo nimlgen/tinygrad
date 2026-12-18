@@ -3,7 +3,7 @@ import ctypes, collections, contextlib, dataclasses, functools, hashlib, array, 
 from tinygrad.helpers import mv_address, getenv, DEBUG, fetch_fw, to_mv, unwrap, to_function_name, wait_cond, to_name
 from tinygrad.uop.ops import UOp, Ops, KernelInfo
 from tinygrad.dtype import dtypes
-from tinygrad.device import Buffer, BufferSpec, Compiled
+from tinygrad.device import Buffer, BufferSpec, Compiled, host_of
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import lower_and_compile, lower_call
 from tinygrad.runtime.autogen import pci
@@ -11,7 +11,7 @@ from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.amd import AMDReg, import_module, import_asic_regs
 from tinygrad.runtime.support.memory import MemoryManager, AddrSpace, MMIOInterface
 from tinygrad.runtime.support.system import PCIDevice
-from tinygrad.codegen.hcq2 import HCQInfo
+from tinygrad.codegen.hcq2 import HCQInfo, make_submit, queue_param
 from tinygrad.runtime.support.usb import USB3, USBMMIOInterface, HOST_SIZE, usb_host
 from tinygrad.runtime.support.am.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, smu_is_smu_alive, smu_set_clocks, gfx_fini_hw
 from tinygrad.runtime.support.am.ip import am_reset, am_boot, am_fini, am_recover
@@ -266,6 +266,8 @@ class AMDev:
     if not cache or (prog:=self.progs.get(key:=(fn, args, *kwargs.items()))) is None:
       self.errors = list[Exception]() # what am_fail of this program can raise
       call = UOp.sink(fn(self.bus, self, *args, **kwargs), arg=KernelInfo(f"run_{fn.__name__}", optimized=True)).call(hcq=HCQInfo((self.cpu,)))
+      if host_of(self.cpu) != self.cpu:
+        call = UOp.sink(make_submit(call, q=queue_param(self.cpu, "COMPUTE:0"), deps=()), arg=call.body.arg).call(hcq=call.arg.hcq)
       prog = (link_linear(lower_and_compile(UOp(Ops.LINEAR, src=(unwrap(lower_call(call)),)))), self.errors)
       if cache: self.progs[key] = prog
     self.words[5] = 0
