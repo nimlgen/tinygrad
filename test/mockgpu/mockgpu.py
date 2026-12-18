@@ -29,8 +29,25 @@ def mock_callback(fn):
 @mock_callback
 def mockgpu_doorbell(addr:int): # compiled stores aren't tracked, so the submits report their doorbells
   for st,en,_,wcb in [x for d in drivers for x in d.tracked_addresses]:
-    if st <= addr < en: wcb(None, addr - st)
+    if st <= addr < en: wcb((ctypes.c_uint32 * ((en - st) // 4)).from_address(st), (addr - st) // 4)
 setattr(libc.dll, "mockgpu_doorbell", mockgpu_doorbell)
+
+@mock_callback
+def mockgpu_peek(addr:int):
+  for st,en,rcb,_ in [x for d in drivers for x in d.tracked_addresses]:
+    if st <= addr < en: rcb((ctypes.c_uint32 * ((en - st) // 4)).from_address(st), (addr - st) // 4)
+setattr(libc.dll, "mockgpu_peek", mockgpu_peek)
+
+if any(t.interface == "MOCKPCI" for t in DEV.value):
+  from tinygrad.runtime.support.am import ip as am_ip
+  am_peek, am_poke = am_ip.am_peek, am_ip.am_poke
+  def mock_am_peek(mem:UOp, i:UOp, out:UOp) -> UOp:
+    peeked = UOp.native("mockgpu_peek").call(mem.getaddr(mem.device) + (i * mem.dtype.itemsize).cast(dtypes.uint64))
+    return am_peek(mem.after(peeked), i, out)
+  def mock_am_poke(mem:UOp, i:UOp, val:UOp, bus:UOp) -> UOp:
+    poked = am_poke(mem, i, val, bus)
+    return UOp.native("mockgpu_doorbell").call((mem.getaddr(mem.device) + (i * mem.dtype.itemsize).cast(dtypes.uint64)).after(poked))
+  am_ip.am_peek, am_ip.am_poke = mock_am_peek, mock_am_poke
 
 mocked = {t.device for t in DEV.value if t.interface.startswith("MOCK")}
 def hook_doorbells(s:UOp) -> UOp|None:

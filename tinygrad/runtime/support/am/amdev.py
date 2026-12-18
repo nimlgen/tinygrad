@@ -1,12 +1,20 @@
 from __future__ import annotations
-import ctypes, collections, dataclasses, functools, hashlib, array, contextlib, time
-from tinygrad.helpers import mv_address, getenv, DEBUG, lo32, hi32, fetch_fw, to_mv, wait_cond
+import ctypes, collections, contextlib, dataclasses, functools, hashlib, array, time, struct
+from tinygrad.helpers import mv_address, getenv, DEBUG, fetch_fw, to_mv, unwrap, to_function_name, wait_cond, to_name
+from tinygrad.uop.ops import UOp, Ops, KernelInfo
+from tinygrad.dtype import dtypes
+from tinygrad.device import Buffer, BufferSpec, Compiled
+from tinygrad.engine.realize import run_linear, link_linear
+from tinygrad.codegen.compile import lower_and_compile, lower_call
 from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support.amd import AMDReg, import_module, import_asic_regs
-from tinygrad.runtime.support.memory import MemoryManager, AddrSpace
+from tinygrad.runtime.support.memory import MemoryManager, AddrSpace, MMIOInterface
 from tinygrad.runtime.support.system import PCIDevice
-from tinygrad.runtime.support.am.ip import AM_IP, AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA
+from tinygrad.codegen.hcq2 import HCQInfo
+from tinygrad.runtime.support.usb import USB3, USBMMIOInterface, HOST_SIZE, usb_host
+from tinygrad.runtime.support.am.ip import AM_SOC, AM_GMC, AM_IH, AM_PSP, AM_SMU, AM_GFX, AM_SDMA, smu_is_smu_alive, smu_set_clocks, gfx_fini_hw
+from tinygrad.runtime.support.am.ip import am_reset, am_boot, am_fini, am_recover
 
 AM_DEBUG = getenv("AM_DEBUG", 0)
 
@@ -14,11 +22,10 @@ AM_DEBUG = getenv("AM_DEBUG", 0)
 class AMRegister(AMDReg):
   adev:AMDev
 
-  def read(self, inst=0, direct=False): return self.adev.rreg(self.addr[inst], inst=inst, direct=direct)
+  def read(self, inst=0): return self.adev.rreg(self.addr[inst])
   def read_bitfields(self, inst=0) -> dict[str, int]: return self.decode(self.read(inst=inst))
 
-  def write(self, _am_val:int=0, inst=0, direct=False, **kwargs):
-    self.adev.wreg(self.addr[inst], _am_val|self.encode(**kwargs), inst=inst, direct=direct)
+  def write(self, _am_val:int=0, inst=0, **kwargs): self.adev.wreg(self.addr[inst], _am_val|self.encode(**kwargs))
 
   def update(self, inst=0, **kwargs): self.write(self.read(inst=inst) & ~self.fields_mask(*kwargs.keys()), inst=inst, **kwargs)
 
@@ -158,12 +165,7 @@ class AMDev:
     pci_dev.reset_lock()
     self._disable_aspm()
     self.vram, self.doorbell64, self.mmio = self.pci_dev.map_bar(0), self.pci_dev.map_bar(2, fmt='Q'), self.pci_dev.map_bar(5, fmt='I')
-
-    # VF related
-    self.is_vf = bool(self.mmio[am.mmRCC_IOV_FUNC_IDENTIFIER] & 1)
-    self.vf_mailbox = self.mmio.view(am.NV_MAIBOX_CONTROL_TRN_OFFSET_BYTE, 2, fmt='B')
-    self.vf_access = self._vf_mailbox_request(am.IDH_REQ_GPU_INIT_ACCESS) if self.is_vf else 0
-    self.vf_rlc_gated:list[tuple[int, int]] = []
+    self.prog_init()
 
     self._run_discovery()
     self._build_regs()
@@ -191,40 +193,27 @@ class AMDev:
 
     # Init hw for IP blocks where it is needed
     if not self.partial_boot:
-      if not self.is_vf and self.psp.is_sos_alive() and self.smu.is_smu_alive(): # skip in vf mode, these are pf funcs.
+      if self.psp.is_sos_alive() and self.run(smu_is_smu_alive)[1]:
         self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) & ~pci.PCI_COMMAND_MASTER, 2)
         if self.is_hive():
           if reset_mode: return # in reset mode, do not raise
           raise RuntimeError("Malformed state. Use extra/amdpci/hive_reset.py to reset the hive")
-        # Quiesce first: mode1 reset over live engines (or max clocks after an AM crash) can wedge RDNA4 until power cycled.
-        # Only drop clocks when recovering an AM session (not amdgpu's state).
-        self.gfx.fini_hw()
+        self.run(gfx_fini_hw)
         if self.reg("regSCRATCH_REG7").read() == AMDev.Version:
-          with contextlib.suppress(TimeoutError): self.smu.set_clocks(level=0)
-        self.gfx.halt_engines()
-        self.sdma.halt_engines()
-        time.sleep(0.1)
-        self.smu.mode1_reset()
+          with contextlib.suppress(TimeoutError): self.run(smu_set_clocks, level=0)
+        self.run(am_reset)
+        time.sleep(0.5) # 500ms
+        # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port
+        # completion timeout, so check config space before touching mmio.
+        wait_cond(self.pci_dev.read_config, 0, 2, value=0x1002, timeout_ms=2000,
+          msg=f"am {self.devfmt}: gpu did not return from mode1 reset, reboot required")
       self._disable_aspm()
       self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MASTER, 2)
-      self.init_hw(self.soc, self.gmc, self.ih, *(() if self.is_vf else (self.psp, self.smu)))
-    elif not self.is_vf: self.psp._tmr_init()
+
+    self.psp.tmr_init(self.run(am_boot)[2])
 
     # Booting done
     self.is_booting = False
-
-    # Re-initialize main blocks
-    self.init_hw(self.gfx, self.sdma)
-
-    if not self.is_vf: # skip in vf mode, these are pf funcs.
-      self.reg("regSCRATCH_REG5").write(self.psp.tmr_size) # scratch registers are writable after GFX initialization
-      self.reg("regSCRATCH_REG7").write(AMDev.Version)
-      self.reg("regSCRATCH_REG6").write(1) # set initialized state.
-      if (max_power:=getenv("AM_POWER_LIMIT", 0.0)) > 0: self.smu.set_power_limit(max_power)
-      levels, perf = {"auto": None, "high": -1, "low": 0}, getenv("AM_PERF_LEVEL", "auto" if max_power > 0 else "high")
-      assert perf in levels, f"AM_PERF_LEVEL must be one of {list(levels)}, got {perf!r}"
-      self.smu.set_clocks(level=levels[perf])
-      for ip in [self.soc, self.gfx]: ip.set_clockgating_state()
 
     pci_dev.reset_lock(False)
     if DEBUG >= 2: print(f"am {self.devfmt}: boot done")
@@ -250,48 +239,52 @@ class AMDev:
     # Init sw for all IP blocks
     for ip in [self.soc, self.gmc, self.ih, self.psp, self.smu, self.gfx, self.sdma]: ip.init_sw()
 
-  def init_hw(self, *blocks:AM_IP):
-    for ip in blocks:
-      ip.init_hw()
-      if DEBUG >= 2: print(f"am {self.devfmt}: {ip.__class__.__name__} initialized")
+  # *** the functions of ip.py that take the bus are uop functions: run as programs on the cpu the gpu is in, this one or the node's
+
+  def prog_init(self):
+    self.cpu = getattr(self.pci_dev, "host", "CPU")
+    self.tag, self.progs = to_function_name(f"am_{self.devfmt}").lower(), dict[tuple, tuple[UOp, list[Exception]]]()
+
+    # the bus: what every access comes after, and the words of the programs ([5] the error, [8:] numbers for python)
+    Compiled.link_bufs[name:=f"{self.tag}_bus"] = bus = Buffer(self.cpu, 8 * 16, options=BufferSpec(nolru=True), preallocate=True)
+    self.bus, self.words = UOp.extern((16,), dtypes.uint64, self.cpu, name), bus.host.view(fmt='Q')
+
+    # behind usb the bus is the link of the gpu's memory ([0] the handle, [1] the context): usb.py lowers the accesses of what is on its device
+    if isinstance(self.mmio, USBMMIOInterface):
+      words = [ctypes.addressof(x.contents) for x in (self.mmio.usb.usb.handle, USB3.ctx())]
+      link = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=struct.pack('2Q', *words).ljust(HOST_SIZE, b'\0'))
+      Compiled.link_bufs[to_name(dev:=f"USB:{self.tag}", "usb_host")] = link
+      self.bus, self.words = usb_host(dev)[:8 * 16].bitcast(dtypes.uint64), link.host.view(0, 8 * 16, fmt='Q')
+    self.rvram, self.rmmio = self.mem(self.vram, "vram"), self.mem(self.mmio, "mmio")
+
+  def mem(self, io:MMIOInterface, name:str) -> UOp: # memory python mapped, as a program reaches it
+    dev = f"USB:{self.tag}" if isinstance(io, USBMMIOInterface) else self.cpu
+    Compiled.link_bufs[name:=f"{self.tag}_{name}"] = Buffer(self.cpu, io.nbytes, options=BufferSpec(external_ptr=io.addr, nolru=True))
+    return UOp.extern((io.nbytes,), dtypes.uint8, dev, name)
+
+  def run(self, fn, *args, cache=False, **kwargs): # a uop function of ip.py as a program, now. gives the numbers it left for python
+    if not cache or (prog:=self.progs.get(key:=(fn, args, *kwargs.items()))) is None:
+      self.errors = list[Exception]() # what am_fail of this program can raise
+      call = UOp.sink(fn(self.bus, self, *args, **kwargs), arg=KernelInfo(f"run_{fn.__name__}", optimized=True)).call(hcq=HCQInfo((self.cpu,)))
+      prog = (link_linear(lower_and_compile(UOp(Ops.LINEAR, src=(unwrap(lower_call(call)),)))), self.errors)
+      if cache: self.progs[key] = prog
+    self.words[5] = 0
+    run_linear(prog[0], jit=True)
+    if (code:=self.words[5]) >> 63: raise RuntimeError(f"am {self.devfmt}: usb transfer failed with {code - (1 << 64)}") # a libusb error
+    if code: raise prog[1][code - 1]
+    return self.words.view(8 * 8)
 
   def fini(self):
     if DEBUG >= 2: print(f"am {self.devfmt}: Finalizing")
-    # a VF may only touch the engines inside an access window, take one so the host does not have to FLR the VF later
-    if self.is_vf and not self.vf_access:
-      with contextlib.suppress(TimeoutError): self.vf_access = self._vf_mailbox_request(am.IDH_REQ_GPU_FINI_ACCESS)
-    for ip in [self.sdma, self.gfx]: ip.fini_hw()
-    if not self.is_vf: self.smu.set_clocks(level=0)
+    self.run(am_fini)
     self.ih.interrupt_handler()
-    if not self.is_vf: self.reg("regSCRATCH_REG6").write(self.is_err_state) # set finalized state.
-    if self.vf_access: self.release_vf_access()
-
-  def release_vf_access(self):
-    rel, self.vf_access = self.vf_access, 0 # give back the same lease that was taken
-    with contextlib.suppress(TimeoutError): self._vf_mailbox_request(rel, wait_ready=False)
-
-  def _vf_mailbox_request(self, req:int, wait_ready=True) -> int:
-    self.vf_mailbox[0] = 0 # drop TRN_MSG_VALID
-
-    wait_cond(lambda: self.vf_mailbox[0] & 2, value=0, timeout_ms=1000, msg="VF mailbox acknowledgement did not clear")
-    for i, val in enumerate((req, 0, 0, 0)): self.mmio[am.mmMAILBOX_MSGBUF_TRN_DW0 + i] = val
-
-    self.vf_mailbox[0] = 1 # set TRN_MSG_VALID
-    wait_cond(lambda: self.vf_mailbox[0] & 2, value=2, timeout_ms=am.NV_MAILBOX_POLL_ACK_TIMEDOUT, msg=f"VF mailbox request {req:#x} was not acked")
-    self.vf_mailbox[0] = 0
-    if wait_ready:
-      wait_cond(lambda: self.mmio[am.mmMAILBOX_MSGBUF_RCV_DW0], value=am.IDH_READY_TO_ACCESS_GPU, timeout_ms=am.NV_MAILBOX_POLL_MSG_TIMEDOUT,
-                msg="VF mailbox: the pf never granted access")
-      self.vf_mailbox[1] = 2 # ack
-    return req + 1
+    self.reg("regSCRATCH_REG6").write(self.is_err_state) # set finalized state.
 
   def recover(self, force=False) -> bool:
     if not force and not self.is_err_state: return False
     if DEBUG >= 3: print(f"am {self.devfmt}: Start recovery")
     self.ih.interrupt_handler()
-    self.gfx.reset_mec()
-    self.sdma.fini_hw()
-    self.sdma.init_hw()
+    self.run(am_recover)
     self.is_err_state = False
     if DEBUG >= 3: print(f"am {self.devfmt}: Recovery complete")
     return True
@@ -305,36 +298,16 @@ class AMDev:
 
   def reg(self, reg:str) -> AMRegister: return self.__dict__[reg]
 
-  def rreg(self, reg:int, inst=0, direct=False) -> int:
-    if not direct and any(lo <= reg <= hi for lo, hi in self.vf_rlc_gated): return self.rlcg_rw(reg, 0, inst, read=True)
+  def rreg(self, reg:int) -> int:
     val = self.indirect_rreg(reg) if reg >= len(self.mmio) else self.mmio[reg]
     if AM_DEBUG >= 4 and getattr(self, '_prev_rreg', None) != (reg, val): print(f"am {self.devfmt}: Reading register {reg:#x} with value {val:#x}")
     self._prev_rreg = (reg, val)
     return val
 
-  def wreg(self, reg:int, val:int, inst=0, direct=False):
+  def wreg(self, reg:int, val:int):
     if AM_DEBUG >= 4: print(f"am {self.devfmt}: Writing register {reg:#x} with value {val:#x}")
-    if not direct and any(lo <= reg <= hi for lo, hi in self.vf_rlc_gated): self.rlcg_rw(reg, val, inst)
-    elif reg >= len(self.mmio): self.indirect_wreg(reg, val)
+    if reg >= len(self.mmio): self.indirect_wreg(reg, val)
     else: self.mmio[reg] = val
-
-  def rlcg_rw(self, addr:int, val:int, inst:int, read=False) -> int:
-    # the rlc gateway takes the grbm selection through its own scratch registers
-    if addr in {self.reg("regGRBM_GFX_CNTL").addr[inst], self.reg("regGRBM_GFX_INDEX").addr[inst]}:
-      self.reg("regSCRATCH_REG2" if addr == self.reg("regGRBM_GFX_CNTL").addr[inst] else "regSCRATCH_REG3").write(val, inst=inst, direct=True)
-      return val
-
-    self.wreg_pair("regSCRATCH_REG", "0", "1", (addr | (0x1 << 28 if read else 0)) << 32 | val, inst=inst, direct=True)
-    self.reg("regRLC_SPARE_INT").write(1, inst=inst, direct=True)
-    wait_cond(lambda: self.reg("regSCRATCH_REG1").read(inst=inst, direct=True) & 0xFFFFF, value=0, msg=f"RLC gateway timeout on {addr:#x}")
-
-    if AM_DEBUG >= 1 and (err:=self.reg("regSCRATCH_REG1").read(inst=inst, direct=True) & 0xF000000):
-      print(f"am {self.devfmt}: RLC gateway refused {addr:#x}: {err:#x}")
-    return self.reg("regSCRATCH_REG0").read(inst=inst, direct=True)
-
-  def wreg_pair(self, reg_base:str, lo_suffix:str, hi_suffix:str, val:int, inst:int=0, direct=False):
-    self.reg(f"{reg_base}{lo_suffix}").write(lo32(val), inst=inst, direct=direct)
-    self.reg(f"{reg_base}{hi_suffix}").write(hi32(val), inst=inst, direct=direct)
 
   def indirect_rreg(self, reg:int) -> int:
     self.reg("regBIF_BX_PF0_RSMU_INDEX").write(reg * 4)
@@ -343,13 +316,6 @@ class AMDev:
   def indirect_wreg(self, reg:int, val:int):
     self.reg("regBIF_BX_PF0_RSMU_INDEX").write(reg * 4)
     self.reg("regBIF_BX_PF0_RSMU_DATA").write(val)
-
-  def indirect_wreg_pcie(self, reg:int, val:int, aid:int=0):
-    reg_addr = reg * 4 + ((((aid & 0b11) << 32) | (1 << 34)) if aid > 0 else 0)
-    self.reg("regBIF_BX0_PCIE_INDEX2").write(lo32(reg_addr))
-    if hi32(reg_addr) > 0: self.reg("regBIF_BX0_PCIE_INDEX2_HI").write(hi32(reg_addr) & 0xff)
-    self.reg("regBIF_BX0_PCIE_DATA2").write(val)
-    if hi32(reg_addr) > 0: self.reg("regBIF_BX0_PCIE_INDEX2_HI").write(0)
 
   def _read_vram(self, addr, size) -> bytes:
     assert addr % 4 == 0 and size % 4 == 0, f"Invalid address {addr:#x} or size {size:#x}"
@@ -416,9 +382,6 @@ class AMDev:
     for prefix, hwip in mods:
       regs = import_asic_regs(prefix, self.ip_ver[hwip], cls=functools.partial(AMRegister, adev=self, bases=self.regs_offset[hwip]))
       self.__dict__.update(regs)
-      if prefix == "gc" and self.is_vf:
-        ext = {seg: max(r.offset for r in regs.values() if r.segment == seg) for seg in {r.segment for r in regs.values()}}
-        self.vf_rlc_gated = sorted((bases[seg], bases[seg] + off) for bases in self.regs_offset[hwip].values() for seg, off in ext.items())
     self.__dict__.update(import_asic_regs('mp', (11, 0, 0), cls=functools.partial(AMRegister, adev=self, bases=self.regs_offset[am.MP1_HWIP])))
 
     # Live AIDs like the kernel: 4 SDMAs per AID; the AID lives iff its group's alive-mask is 0xf/0x3/0xc.

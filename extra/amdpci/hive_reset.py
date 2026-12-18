@@ -5,6 +5,7 @@ from tinygrad.helpers import Context
 from tinygrad.runtime.support.system import System, PCIDevice
 from tinygrad.runtime.support.system import FileIOInterface
 from tinygrad.runtime.support.am.amdev import AMDev
+from tinygrad.runtime.support.am.ip import smu_mode1_reset
 
 if __name__ == "__main__":
   gpus = System.pci_scan_bus(0x1002, [(0xffff, [0x74a1, 0x75a0])])
@@ -17,4 +18,4 @@ if __name__ == "__main__":
   with Context(DEBUG=2):
     for pcidev in pcidevs:
       amdevs.append(AMDev(pcidev, reset_mode=True))
-    for amdev in amdevs: amdev.smu.mode1_reset()
+    for amdev in amdevs: amdev.run(smu_mode1_reset)

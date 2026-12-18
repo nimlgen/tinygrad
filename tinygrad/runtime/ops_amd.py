@@ -823,8 +823,7 @@ class AMDDevice(Compiled):
   def __init__(self, device:str=""):
     self.iface = self._select_iface(device)
     self.is_usb = isinstance(self.iface, USBIface)
-    self.is_vf = self.is_am() and self.iface.dev_impl.is_vf
-    self.can_recover = self.is_am() and not self.is_vf
+    self.can_recover = self.is_am()
 
     self.target:tuple[int, ...] = ((trgt:=self.iface.props['gfx_target_version']) // 10000, (trgt // 100) % 100, trgt % 100)
     self.arch = "gfx%d%x%x" % self.target
@@ -866,12 +865,6 @@ class AMDDevice(Compiled):
       self.prof_slots, self.prof_read = getenv("PROF_SLOTS", 32), 0
       self.sqtt_ses, self.sqtt_win = self.se_cnt * self.xccs, (getenv("SQTT_BUFFER_SIZE", 256) << 20) // self.prof_slots # mb, per shader engine
       Compiled.link_bufs |= {to_name(self.device, n): lambda b, n=n: getattr(self, n) for n in ("prof_log", "pmc_buf", "sqtt_buf", "sqtt_wptrs")}
-
-    # the pf resets a vf that holds its init access for 20s: set up every queue now and hand it back
-    if self.is_vf:
-      self.compute_queue # the property builds it
-      for idx in range(min(self.iface.count, 8)): self.sdma_queue(idx)
-      self.iface.dev_impl.release_vf_access()
 
   def create_queue(self, queue_type, ring_size, ctx_save_restore_size=0, eop_buffer_size=0, ctl_stack_size=0, debug_memory_size=0, idx=0):
     spec = BufferSpec(host=True, uncached=True, cpu_access=True)

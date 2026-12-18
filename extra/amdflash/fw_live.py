@@ -207,13 +207,14 @@ def cmd_live_flash(args):
     raise ValueError("live PSP image must be non-empty, 4-byte aligned, and at most 16 MiB")
   pci_dev = open_gpu(args.device, args.transport)
   from tinygrad.runtime.support.am.amdev import AMDev
+  from tinygrad.runtime.support.am.ip import gmc_flush_hdp
   started = time.monotonic()
   adev = AMDev(pci_dev)
   print(f"AMDev booted, SOS alive={adev.psp.is_sos_alive()}", flush=True)
   paddr = adev.mm.palloc(len(image), align=0x1000, zero=False)
   try:
     adev.vram.view(paddr, len(image), 'B')[:] = image
-    adev.gmc.flush_hdp()
+    adev.run(gmc_flush_hdp)
     mc_address = adev.paddr2mc(paddr)
     print(f"staged IFWI at VRAM paddr={paddr:#x} mc={mc_address:#x}", flush=True)
     LivePSPFlash(pci_dev).update(mc_address)
