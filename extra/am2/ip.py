@@ -1,13 +1,15 @@
 from __future__ import annotations
 import ctypes, dataclasses, functools, operator
 from typing import Literal, Iterable
-from tinygrad.uop.ops import UOp, Ops, uopfunc
+from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbits, round_up, getenv
+from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbits, round_up, getenv, unwrap
+from tinygrad.engine.realize import run_linear, link_linear
+from tinygrad.codegen.compile import lower_and_compile
 from tinygrad.runtime.autogen import libc
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.amd import import_soc
-from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch
+from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch, HCQInfo, lower_call
 
 # **** access
 
@@ -191,8 +193,6 @@ class AM_GMC(AM_IP):
     if self.adev.ip_ver[am.GC_HWIP] < (10,0,0): return (pte & am.AMDGPU_PDE_PTE) if pte_lv != am.AMDGPU_VM_PDB0 else not (pte & am.AMDGPU_PTE_TF)
     return pte & (am.AMDGPU_PDE_PTE_GFX12 if self.adev.ip_ver[am.GC_HWIP] >= (12,0,0) else am.AMDGPU_PDE_PTE)
 
-  def flush_tlb(self, ip:Literal["MM", "GC"], vmid, flush_type=0): self.adev.run(gmc_flush_tlb, ip, vmid, flush_type, cache=self.hub_initted[ip])
-
 @uopfunc
 def gmc_init_hw(bus:UOp, adev) -> UOp: return gmc_init_hub(bus, adev, "MM", insts=adev.gmc.mm_insts).sink()
 
@@ -284,32 +284,29 @@ class AM_SMU(AM_IP):
     self.driver_table_paddr = self.adev.mm.palloc(0x4000, zero=False, boot=True)
 
   def read_table(self, table_t, arg):
-    if self.adev.ip_ver[am.MP0_HWIP] in {(13,0,6),(13,0,12),(13,0,15)}: self.adev.run(smu_send_msg, self.smu_mod.PPSMC_MSG_GetMetricsTable, arg)
-    else: self.adev.run(smu_send_msg, self.smu_mod.PPSMC_MSG_TransferTableSmu2Dram, arg)
+    if self.adev.ip_ver[am.MP0_HWIP] in {(13,0,6),(13,0,12),(13,0,15)}: msg = self.smu_mod.PPSMC_MSG_GetMetricsTable
+    else: msg = self.smu_mod.PPSMC_MSG_TransferTableSmu2Dram
+    run_linear(am_linear(self.adev, smu_send_msg, msg, arg))
     return table_t.from_buffer(bytearray(self.adev.vram.view(self.driver_table_paddr, ctypes.sizeof(table_t))[:]))
 
   def aca_read_reg(self, bank_idx:int, reg_idx:int, ue=True) -> int:
-    msg = self.smu_mod.PPSMC_MSG_McaBankDumpDW if ue else self.smu_mod.PPSMC_MSG_McaBankCeDumpDW
-    return (self.adev.run(smu_send_msg, msg, (bank_idx << 16) | (reg_idx * 8 + 4), read_back_arg=True)[1] << 32) | \
-            self.adev.run(smu_send_msg, msg, (bank_idx << 16) | (reg_idx * 8), read_back_arg=True)[1]
+    msg, val = self.smu_mod.PPSMC_MSG_McaBankDumpDW if ue else self.smu_mod.PPSMC_MSG_McaBankCeDumpDW, 0
+    for dw in (reg_idx * 8 + 4, reg_idx * 8):
+      run_linear(am_linear(self.adev, smu_send_msg, msg, (bank_idx << 16) | dw, read_back_arg=True))
+      val = (val << 32) | am_result(self.adev)[1]
+    return val
 
   def aca_read_banks(self, ue=True) -> list[list[int]]:
     if not hasattr(self.smu_mod, 'PPSMC_MSG_QueryValidMcaCount'): return []
     count_msg = self.smu_mod.PPSMC_MSG_QueryValidMcaCount if ue else self.smu_mod.PPSMC_MSG_QueryValidMcaCeCount
-    count = self.adev.run(smu_send_msg, count_msg, 0, read_back_arg=True)[1]
-    return [[self.aca_read_reg(idx, reg_idx, ue=ue) for reg_idx in range(16)] for idx in range(count)]
+    run_linear(am_linear(self.adev, smu_send_msg, count_msg, 0, read_back_arg=True))
+    return [[self.aca_read_reg(idx, reg_idx, ue=ue) for reg_idx in range(16)] for idx in range(am_result(self.adev)[1])]
 
 @uopfunc
 def smu_init_hw(bus:UOp, adev) -> UOp:
   bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetDriverDramAddrHigh, hi32(adev.paddr2mc(adev.smu.driver_table_paddr))))
   bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_SetDriverDramAddrLow, lo32(adev.paddr2mc(adev.smu.driver_table_paddr))))
   return bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_EnableAllSmuFeatures, 0)).sink()
-
-@uopfunc
-def smu_is_smu_alive(bus:UOp, adev) -> UOp:
-  bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_GetSmuVersion, 0, timeout=100, suppress=True))
-  bus, resp = RREG32(bus, adev.mmMP1_SMN_C2PMSG_90)
-  return am_out(bus, 1, resp.ne(0)).sink()
 
 @uopfunc
 def smu_mode1_reset(bus:UOp, adev) -> UOp:
@@ -388,7 +385,9 @@ class AM_GFX(AM_IP):
     self.mqd_paddr = [self.adev.mm.palloc(0x1000 * self.xccs, zero=False, boot=True) for i in range(2)]
     self.mqd_mc = [self.adev.paddr2mc(mqd_paddr) for mqd_paddr in self.mqd_paddr]
 
-  def setup_ring(self, *args, **kwargs) -> int: return self.adev.run(gfx_setup_ring, *args, **kwargs)[1]
+  def setup_ring(self, *args, **kwargs) -> int:
+    run_linear(am_linear(self.adev, gfx_setup_ring, *args, **kwargs))
+    return am_result(self.adev)[1]
 
 @uopfunc
 def gfx_init_hw(bus:UOp, adev) -> UOp:
@@ -447,9 +446,6 @@ def gfx_init_hw(bus:UOp, adev) -> UOp:
   # set 1 partition on bare metal.
   if adev.gfx.xccs > 1: bus = psp_spatial_partition_cmd(bus, adev, 1)
   return bus.sink()
-
-@uopfunc
-def gfx_fini_hw(bus:UOp, adev) -> UOp: return gfx_dequeue_hqds(bus, adev).sink()
 
 @uopfunc
 def gfx_reset_mec(bus:UOp, adev) -> UOp:
@@ -677,7 +673,9 @@ class AM_SDMA(AM_IP):
     self.engs = 16 if self.adev.ip_ver[am.SDMA0_HWIP] < (5,0,0) else \
       sum(len(self.adev.regs_offset[hw].keys() - self.adev.harvested[hw]) for hw in (am.SDMA0_HWIP, am.SDMA1_HWIP))
 
-  def setup_ring(self, *args, **kwargs) -> int: return self.adev.run(sdma_setup_ring, *args, **kwargs)[1]
+  def setup_ring(self, *args, **kwargs) -> int:
+    run_linear(am_linear(self.adev, sdma_setup_ring, *args, **kwargs))
+    return am_result(self.adev)[1]
 
 @uopfunc
 def sdma_halt_engines(bus:UOp, adev) -> UOp:
@@ -926,15 +924,40 @@ def psp_rlc_autoload_cmd(bus:UOp, adev) -> UOp:
 
 # **** driver
 
-@uopfunc
-def am_reset(bus:UOp, adev) -> UOp:
-  # Quiesce first: mode1 reset over live engines can wedge the GPU until power cycled.
-  for quiesce in [gfx_halt_engines, sdma_halt_engines]: bus = bus.after(quiesce(bus, adev))
-  bus = sleep(bus, 0.1)
-  return bus.after(smu_mode1_reset(bus, adev)).sink()
+def am_result(adev): # the numbers the last program left for python. raises the first error of it
+  code, adev.words[5] = adev.words[5], 0
+  if code: raise RuntimeError(f"am {adev.devfmt}: usb transfer failed with {code - (1 << 64)}") if code >> 63 else adev.errors[code - 1]
+  return adev.words.view(8 * 8)
+
+def am_linear(adev, fn, *args, cache=False, **kwargs) -> UOp: # a uop function of the bus as a linear for run_linear
+  am_result(adev)
+  if not cache or (prog:=adev.progs.get(key:=(fn, args, *kwargs.items()))) is None:
+    adev.errors = list[Exception]() # what am_fail of this program can raise
+    call = UOp.sink(fn(adev.bus, adev, *args, **kwargs), arg=KernelInfo(f"run_{fn.__name__}", optimized=True)).call(hcq=HCQInfo((adev.cpu,)))
+    prog = (link_linear(lower_and_compile(UOp(Ops.LINEAR, src=(unwrap(lower_call(call)),)))), adev.errors)
+    if cache: adev.progs[key] = prog
+  linear, adev.errors = prog
+  return linear
 
 @uopfunc
-def am_boot(bus:UOp, adev) -> UOp:
+def am_reset_hw(bus:UOp, adev) -> UOp:
+  bus, sos = psp_is_sos_alive(bus, adev)
+  bus = bus.after(smu_send_msg(bus, adev, adev.smu.smu_mod.PPSMC_MSG_GetSmuVersion, 0, timeout=100, suppress=True))
+  bus, resp = RREG32(bus, adev.mmMP1_SMN_C2PMSG_90)
+  live = UOp.range((sos & resp.ne(0)).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
+  then, version = RREG32(gfx_dequeue_hqds(bus.after(live), adev), adev.reg("regSCRATCH_REG7"))
+  booted = UOp.range(version.eq(adev.Version).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
+  clocked = smu_set_clocks(then.after(booted), adev, level=0)
+  then = then.after(UOp(Ops.NOOP).after(clocked).end(booted))
+  then = then.without_after.after(then.index(5).store(u64(0)))
+  # Quiesce first: mode1 reset over live engines can wedge the GPU until power cycled.
+  for quiesce in [gfx_halt_engines, sdma_halt_engines]: then = then.after(quiesce(then, adev))
+  then = sleep(then, 0.1)
+  then = sleep(then.after(smu_mode1_reset(then, adev)), 0.5)
+  return bus.after(UOp(Ops.NOOP).after(then).end(live)).sink()
+
+@uopfunc
+def am_boot_hw(bus:UOp, adev) -> UOp:
   # Init hw for IP blocks where it is needed
   if not adev.partial_boot:
     for init_hw in [soc_init_hw, gmc_init_hw, ih_init_hw, psp_init_hw, smu_init_hw]: bus = bus.after(init_hw(bus, adev))
@@ -954,11 +977,24 @@ def am_boot(bus:UOp, adev) -> UOp:
   return WREG32(bus, adev.reg("regSCRATCH_REG6"), 1).sink() # set initialized state.
 
 @uopfunc
-def am_fini(bus:UOp, adev) -> UOp:
-  for fini_hw in [sdma_fini_hw, gfx_fini_hw]: bus = bus.after(fini_hw(bus, adev))
-  return bus.after(smu_set_clocks(bus, adev, level=0)).sink()
+def am_fini_hw(bus:UOp, adev) -> UOp:
+  bus = gfx_dequeue_hqds(bus.after(sdma_fini_hw(bus, adev)), adev)
+  bus = bus.after(smu_set_clocks(bus, adev, level=0))
+  return WREG32(bus, adev.reg("regSCRATCH_REG6"), int(adev.is_err_state)).sink() # set finalized state.
 
 @uopfunc
-def am_recover(bus:UOp, adev) -> UOp:
+def am_recover_hw(bus:UOp, adev) -> UOp:
   for recover in [gfx_reset_mec, sdma_fini_hw, sdma_init_hw]: bus = bus.after(recover(bus, adev))
   return bus.sink()
+
+def am_reset(adev) -> UOp: return am_linear(adev, am_reset_hw)
+def am_boot(adev) -> UOp: return am_linear(adev, am_boot_hw)
+
+def am_fini(adev) -> UOp:
+  if DEBUG >= 2: print(f"am {adev.devfmt}: Finalizing")
+  adev.ih.interrupt_handler()
+  return am_linear(adev, am_fini_hw)
+
+def am_recover(adev) -> UOp:
+  recover, adev.is_err_state = am_linear(adev, am_recover_hw), False
+  return recover
