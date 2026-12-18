@@ -68,10 +68,10 @@ pm_beam = PatternMatcher([
 
 @rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
 def hcq_compile(linear:UOp, profile:bool) -> UOp:
-  if any(c.without_after.arg.hcq is not None for c in linear.src): return linear # compiled already
-
-  linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
-  lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
+  if all(c.without_after.arg.hcq is None for c in linear.src): # not compiled already
+    linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
+    linear = sched_batches(linear, profile)
+  lin = graph_rewrite(linear, pm_lower_call, walk=True, name="lower call")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
 
 def get_targets(u:UOp) -> list[Target]:
