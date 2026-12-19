@@ -340,14 +340,20 @@ class SDCCRenderer(CStyleLanguage): # C for the 8051: int is 16 bits, data is xd
     (UPat.cvar("c").cast(dtypes.int64), lambda ctx,c: f"({c.val+1}ll-1)" if c.val == dtypes.int64.min else f"{c.val}ll"),
     (UPat.cvar("c").cast(dtypes.uint64, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ull"),
     (UPat.cvar("c").cast(dtypes.int32), lambda ctx,c: f"{c.val}l"),
-    (UPat.cvar("c").cast(dtypes.uint32, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ul")]) + base_rewrite
+    (UPat.cvar("c").cast(dtypes.uint32, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ul"),
+    # a table lives in xdata: a local would be on the external stack, and nothing runs the initializers of a loaded program
+    (UPat(Ops.BINARY, name="x"), lambda ctx,x: f"static unsigned char {ctx[x]}[{len(x.arg)}]; for (int i = 0; i < {len(x.arg)}; i++) "
+     f'{ctx[x]}[i] = "' + "".join(f"\\x{b:02x}" for b in x.arg) + '"[i];')]) + base_rewrite
   stack_page = 0x5C # spills live on sdcc's external stack: this page of xdata, P2 picks it, the node links its pointers
-  def render_def(self, u:UOp, name:str, val:str) -> str: return f"static {self.render_type(u)} {name}; {name} = {val}" # values live in xdata
+  def render_def(self, u:UOp, name:str, val:str) -> str: # a wide value lives in xdata, a byte in a register
+    return f"static {self.render_type(u)} {name}; {name} = {val}" if u.dtype.itemsize > 2 else super().render_def(u, name, val)
   def render_buffer(self, x:UOp): return f"static {super().render_buffer(x)}"
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str: # a kernel's entry points P2 at its stack
     if not uops[-1].arg.kernel: return super().render_kernel(function_name, kernel, bufs, uops, prefix)
     body = super().render_kernel(f"{function_name}_body", kernel, bufs, uops, prefix)
-    entry = f"push 0xA0\n mov 0xA0,#{self.stack_page}\n mov _spx,#0\n lcall _{function_name}_body\n pop 0xA0\n ret" # the args stay in dptr
+    # the firmware calls with sp 0x83, too little for sdcc's spills: the stack starts at 0x43, the return address and sp wait at 0x3d-0x3f
+    entry = f"pop 0x3F\n pop 0x3E\n mov 0x3D,sp\n mov sp,#0x42\n push 0xA0\n mov 0xA0,#{self.stack_page}\n mov _spx,#0\n" \
+            f" lcall _{function_name}_body\n pop 0xA0\n mov sp,0x3D\n push 0x3E\n push 0x3F\n ret" # the args stay in dptr
     return f"{body}\nvoid {function_name}(void) __naked {{ __asm\n {entry}\n__endasm; }}"
   def __init__(self, target:Target):
     super().__init__(target)

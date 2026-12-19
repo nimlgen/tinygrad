@@ -548,16 +548,19 @@ def asm24_ms(ms:UOp) -> UOp: # get_time_ms: timer 0 runs a ms at a time, the clo
   ticked = clock.after(timer).index(CLOCK // 8).store(clock.after(timer).index(CLOCK // 8).load() + 1).end(expired)
   return ms.index(0).store(clock.after(ticked).index(CLOCK // 8).load()).sink()
 
+def tlp_addr(b:UOp, idx:UOp, dt:DType) -> UOp: # a constant offset goes in the address arg: batches share their program
+  return (b.shrink(((idx.arg, idx.arg + 1),)).getaddr("CPU") if idx.op is Ops.CONST else usb_addr(b, idx, dt)).after(*usb_deps(b))
+
 def tlp_store(b:UOp, idx:UOp, v:UOp) -> UOp: # dword by dword
   if idx.op is Ops.STACK:
     stored = tlp_store(b, idx.src[0], v.src[0])
     for i, w in zip(idx.src[1:], v.src[1:]): stored = tlp_store(b.after(stored), i, w)
     return stored
-  addr, n = usb_addr(b, idx, v.dtype).after(*usb_deps(b)), UOp.const(v.dtype.itemsize // 4, dtypes.int)
+  addr, n = tlp_addr(b, idx, v.dtype), UOp.const(v.dtype.itemsize // 4, dtypes.int)
   return UOp.native("tlp_send").call(addr, v.cast(dtypes.uint64), n)
 
 def tlp_load(b:UOp, idx:UOp, ld:UOp) -> UOp:
-  addr, n, out = usb_addr(b, idx, ld.dtype).after(*usb_deps(b)), UOp.const(ld.dtype.itemsize // 4, dtypes.int), usb_stack(dtypes.uint64)
+  addr, n, out = tlp_addr(b, idx, ld.dtype), UOp.const(ld.dtype.itemsize // 4, dtypes.int), usb_stack(dtypes.uint64)
   return out.after(UOp.native("tlp_read").call(addr, n, out.index(0))).index(0).load().cast(ld.dtype)
 
 pm_asm24 = PatternMatcher([ # how a program on the 8051 reaches the gpu: native stubs, then their bodies
