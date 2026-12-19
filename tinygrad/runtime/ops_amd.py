@@ -707,13 +707,18 @@ class KFDIface:
     return inf
   def is_wgp_active(self, xcc, se, sa, wgp) -> bool: return ((self.drm_dev_info.cu_bitmap[se % 4][sa + (se // 4) * 2] >> (2 * wgp)) & 0x3) == 0x3
 
+def am_dev(pci_dev): # a gpu with a node host is booted and driven by am2's programs on the node
+  if getattr(pci_dev, "host", None) is None: return AMDev(pci_dev)
+  from extra.am2.amdev import AM2Dev
+  return AM2Dev(pci_dev)
+
 class PCIIface(PCIIfaceBase):
   def __init__(self, dev, dev_id):
     pci_ids = {"gfx1100": (0X744C,), "gfx1102": (0x7480,), "gfx1201": (0x7550, 0x7551), "gfx1200": (0x7590,),
                "gfx942": (0x74A1, 0x74B5), "gfx950": (0x75A0, 0x75A8, 0x75B0, 0x75B3)}
     devs = ((0xffff, pci_ids[arch.split(',')[0]] if (arch:=DEV.target('AMD').arch) else tuple(i for v in pci_ids.values() for i in v)),)
     super().__init__(dev, dev_id, vendor=0x1002, devices=devs, vram_bar=0, va_start=AMMemoryManager.va_allocator.base,
-                     va_size=AMMemoryManager.va_allocator.size, dev_impl_t=AMDev)
+                     va_size=AMMemoryManager.va_allocator.size, dev_impl_t=am_dev)
     self._compute_props()
 
   def p2p_paddrs(self, paddrs:list[tuple[int,int]]) -> tuple[list[tuple[int,int]], AddrSpace]:
@@ -788,10 +793,7 @@ class USBIface(PCIIface):
     if dev_id >= len(visible:=filter_visible_devices(USB3.list_devices(0xADD1, 0x0001) + USB3.list_devices(0x3801, 0x0001), "AMD")):
       raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(visible))} available)")
     self.dev, self.pci_dev, self.vram_bar, self.count = dev, USBPCIDevice("AM", *visible[dev_id]), 0, len(visible)
-    if self.host is None: self.dev_impl = AMDev(self.pci_dev)
-    else: # a gpu with a node host is booted and driven by am2's programs on the node
-      from extra.am2.amdev import AM2Dev
-      self.dev_impl = AM2Dev(self.pci_dev)
+    self.dev_impl = am_dev(self.pci_dev)
     self._compute_props()
 
   @functools.cached_property

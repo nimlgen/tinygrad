@@ -1,13 +1,11 @@
-from __future__ import annotations
 import ctypes, struct, time, functools, itertools, subprocess, tempfile, pathlib, re
 from typing import cast, Callable
 from tinygrad.runtime.autogen import libusb, libc
 from tinygrad.helpers import DEBUG, DEV, to_mv, round_up, ceildiv, to_tuple, unwrap
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import AxisType, KernelInfo, UOp, UPat, Ops, PatternMatcher, uopfunc, graph_rewrite
-from tinygrad.device import Buffer, BufferSpec, Compiled, Device, Program, is_iface_usb, host_of
+from tinygrad.device import Buffer, BufferSpec, Compiled, Device, is_iface_usb, host_of
 from tinygrad.codegen import to_program
-from tinygrad.renderer import TinyELF
 from tinygrad.renderer.cstyle import SDCCRenderer
 from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, to_name, get_time_ms, layout_args, get_call_kernel_args
 from tinygrad.codegen.compile import lower_call
@@ -251,15 +249,6 @@ class ASM24Node: # the controller's 8051 runs the programs we link and load into
     self.data.alloc(int(unwrap(re.search(r"C:\s+([0-9A-F]{8})\s+l_XSEG\s", sym)).group(1), 16))
     self.loaded[key] = int(unwrap(re.search(rf"C:\s+([0-9A-F]{{8}})\s+_{name}\s", sym)).group(1), 16)
     return self.loaded[key]
-
-class ASM24Program(Program): # an 8051 program, loaded when a link asks for its address
-  def __init__(self, dev, obj:TinyELF, links:dict[str, ASM24Program]): self.node, self.obj, self.links = dev.remote, obj, links
-  @property
-  def fxn(self) -> int:
-    for _ in range(2): # the programs it calls first. a load that did not fit dropped them all: they load again
-      gen, links = self.node.gen, tuple((n, p.fxn) for n, p in self.links.items())
-      if gen == self.node.gen and (addr:=self.node.load_prog(self.obj.lib, self.obj.name, links)) is not None: return addr
-    raise RuntimeError(f"8051 {self.obj.name}: the program and the ones it calls do not fit in the code ram")
 
 # *****************
 # 1. placeholders
@@ -560,9 +549,9 @@ def tlp_read(addr:UOp, n:UOp, out:UOp, fmt:UOp, val:UOp) -> UOp: # n dwords of a
   return out.index(0).store(x.after(read).bitcast(dtypes.uint64).index(SCRATCH // 8 + 2).load()).sink()
 
 @uopfunc
-def tlp_copy(addr:UOp, src:UOp, n:UOp) -> UOp: # dword by dword, from a buffer or a value
+def tlp_copy(addr:UOp, src:UOp, off:UOp, n:UOp) -> UOp: # dword by dword, from a buffer at byte off or a value
   i = UOp.range((n // 4).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-  word = (src if src.addrspace is AddrSpace.ALU else src.bitcast(dtypes.uint32).index(i).load()).cast(dtypes.uint64)
+  word = (src if src.addrspace is AddrSpace.ALU else src.bitcast(dtypes.uint32).index(i + off // 4).load()).cast(dtypes.uint64)
   return tlp_send(addr + (i * 4).cast(dtypes.uint64), word, UOp.const(1, dtypes.int), UOp.const(0x0F60, dtypes.uint16)).end(i).sink()
 
 @uopfunc
@@ -614,10 +603,11 @@ def cfg_rw(buf:UOp, n:UOp, off:UOp, fmt:int) -> UOp: # pread and pwrite of the g
 
 pm_asm24 = PatternMatcher([ # how a program on the 8051 reaches the gpu: native stubs, then their bodies
   (UPat.native("memcpy").call(UPat.var("dst"), UPat.var("src"), UPat.var("n")), lambda dst, src, n:
-   UOp.native("tlp_copy").call(usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b)), src, n) if on_pcie(dst.src[0]) else None),
-  (UPat.native("memset").call(UPat.var("dst"), UPat.const(0).or_casted(), UPat.var("n")), lambda dst, n:
-   UOp.native("tlp_copy").call(usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b)), UOp.const(0, dtypes.uint32), n) \
+   UOp.native("tlp_copy").call(usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b)), src.src[0], src.src[1] * src.dtype.itemsize, n) \
      if on_pcie(dst.src[0]) else None),
+  (UPat.native("memset").call(UPat.var("dst"), UPat.const(0).or_casted(), UPat.var("n")), lambda dst, n:
+   UOp.native("tlp_copy").call(usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b)), UOp.const(0, dtypes.uint32),
+                               UOp.const(0, dtypes.int), n) if on_pcie(dst.src[0]) else None),
   (UPat.native("pread").call(UPat(), UPat.var("buf"), UPat.var("n"), UPat.var("off")), lambda buf, n, off: cfg_rw(buf, n, off, 0x04)),
   (UPat.native("pwrite").call(UPat(), UPat.var("buf"), UPat.var("n"), UPat.var("off")), lambda buf, n, off: cfg_rw(buf, n, off, 0x44)),
   (UPat.var("b").index(UPat.var("idx")).store(UPat.var("v")), lambda b, idx, v: tlp_store(b, idx, v) if on_pcie(b) else None),
@@ -629,7 +619,8 @@ pm_asm24 = PatternMatcher([ # how a program on the 8051 reaches the gpu: native 
    lambda addr, n, out: tlp_read(addr, n, out, UOp.const(0x0F20, dtypes.uint16), UOp.const(0, dtypes.uint64))),
   (UPat(Ops.CALL, src=(UPat.native("tlp_cfg"), UPat.var("off"), UPat.var("val"), UPat.var("n"), UPat.var("fmt"), UPat.var("out"))),
    lambda off, val, n, fmt, out: tlp_cfg(off, val, n, fmt, out)),
-  (UPat(Ops.CALL, src=(UPat.native("tlp_copy"), UPat.var("addr"), UPat.var("src"), UPat.var("n"))), lambda addr, src, n: tlp_copy(addr, src, n)),
+  (UPat(Ops.CALL, src=(UPat.native("tlp_copy"), UPat.var("addr"), UPat.var("src"), UPat.var("off"), UPat.var("n"))),
+   lambda addr, src, off, n: tlp_copy(addr, src, off, n)),
   (UPat(Ops.CALL, src=(UPat(Ops.SINK, arg=KernelInfo("do_get_time_ms")), UPat.var("ms"))), lambda ms: asm24_ms(ms)),
   (UPat.native("usleep").call(UPat.var("us")), lambda us: asm24_usleep(us)),
 ])

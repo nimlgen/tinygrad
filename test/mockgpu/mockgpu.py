@@ -29,8 +29,37 @@ def mock_callback(fn):
 @mock_callback
 def mockgpu_doorbell(addr:int): # compiled stores aren't tracked, so the submits report their doorbells
   for st,en,_,wcb in [x for d in drivers for x in d.tracked_addresses]:
-    if st <= addr < en: wcb(None, addr - st)
+    if st <= addr < en: wcb((ctypes.c_uint32 * ((en - st) // 4)).from_address(st), (addr - st) // 4)
 setattr(libc.dll, "mockgpu_doorbell", mockgpu_doorbell)
+
+@mock_callback
+def mockgpu_peek(addr:int): # and the loads ask for the value first
+  for st,en,rcb,_ in [x for d in drivers for x in d.tracked_addresses]:
+    if st <= addr < en: rcb((ctypes.c_uint32 * ((en - st) // 4)).from_address(st), (addr - st) // 4)
+setattr(libc.dll, "mockgpu_peek", mockgpu_peek)
+
+def mock_file_io(rw:str): # compiled pread and pwrite of a mocked file go to the mock
+  real = getattr(libc.dll, rw)
+  @ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64)
+  def io(fd, buf, n, off):
+    if fd not in tracked_fds: return real(fd, ctypes.c_void_p(buf), ctypes.c_size_t(n), ctypes.c_int64(off))
+    tracked_fds[fd].seek(off)
+    if rw == "pwrite": tracked_fds[fd].write_contents(ctypes.string_at(buf, n))
+    else: ctypes.memmove(buf, tracked_fds[fd].read_contents(n), n)
+    return n
+  return io
+
+if any(t.interface == "MOCKPCI" for t in DEV.value): # am2's programs: registers in memory the mock syncs, config space in its file
+  for rw in ("pread", "pwrite"): setattr(libc.dll, rw, mock_file_io(rw))
+  from extra.am2 import ip as am_ip
+  am_peek, am_poke = am_ip.am_peek, am_ip.am_poke
+  def mock_am_peek(st:UOp, mem:UOp, i:UOp, out:UOp) -> UOp:
+    peeked = UOp.native("mockgpu_peek").call((mem.getaddr(mem.device) + (i * mem.dtype.itemsize).cast(dtypes.uint64)).after(st))
+    return am_peek(st.after(peeked), mem, i, out)
+  def mock_am_poke(st:UOp, mem:UOp, i:UOp, val:UOp) -> UOp:
+    poked = am_poke(st, mem, i, val)
+    return UOp.native("mockgpu_doorbell").call((mem.getaddr(mem.device) + (i * mem.dtype.itemsize).cast(dtypes.uint64)).after(poked))
+  am_ip.am_peek, am_ip.am_poke = mock_am_peek, mock_am_poke
 
 mocked = {t.device for t in DEV.value if t.interface.startswith("MOCK")}
 def hook_doorbells(s:UOp) -> UOp|None:

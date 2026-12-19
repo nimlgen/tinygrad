@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools
+import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools, json
 import fcntl
 from types import SimpleNamespace
 from tinygrad.device import BufferStorage, Buffer, Device
@@ -385,7 +385,7 @@ class PCIIfaceBase:
 
 class RemoteCmd(enum.IntEnum):
   PROBE,MAP_BAR,MAP_SYSMEM_FD,CFG_READ,CFG_WRITE,RESET,MMIO_READ,MMIO_WRITE,MAP_SYSMEM,SYSMEM_READ,SYSMEM_WRITE,RESIZE_BAR,PING = range(13)
-  LOAD_PROG,EXEC_PROG,UNMAP_SYSMEM = range(13, 16)
+  LOAD_PROG,EXEC_PROG,UNMAP_SYSMEM,REGION = range(13, 17)
 
 REMOTE_REQ, REMOTE_RESP = '<BIIQQQ', '<BQQ' # (cmd, dev, bar, arg0, arg1, arg2) and (status, resp0, resp1)
 
@@ -456,6 +456,10 @@ class RemotePCIDevice(PCIDevice):
     self.sock, self.pcibus, self.dev_id, self.irq_poller = sock, pcibus, int(pcibus.split(':')[-1]), None
     self.host = "CPU:%s:%d" % sock.getpeername()[:2]
 
+  gen = 0 # the node keeps every program it loads
+  @functools.cache
+  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int:
+    return self.rpc(RemoteCmd.LOAD_PROG, len(lib), len(ids:=json.dumps(dict(links)).encode()), payload=lib + ids)[0]
   def rpc(self, cmd:RemoteCmd, *args:int, bar:int=0, payload:bytes|memoryview=b'', readout_size:int=0) -> tuple[int, int, bytes]:
     return RemotePCIDevice._rpc(self.sock, cmd, *args, dev=self.dev_id, bar=bar, payload=payload, readout_size=readout_size)
 
@@ -470,6 +474,8 @@ class RemotePCIDevice(PCIDevice):
   def read_config(self, offset:int, size:int): return self.rpc(RemoteCmd.CFG_READ, offset, size)[0]
   def write_config(self, offset:int, value:int, size:int): self.rpc(RemoteCmd.CFG_WRITE, offset, size, value)
   def resize_bar(self, bar_idx:int): self.rpc(RemoteCmd.RESIZE_BAR, bar=bar_idx)
+  @functools.cache
+  def region(self, idx:int=vfio.VFIO_PCI_CONFIG_REGION_INDEX): return SimpleNamespace(fd=(r:=self.rpc(RemoteCmd.REGION, idx))[0]), r[1] # node's fd
   @functools.cache
   def _bar(self, bar:int) -> tuple[int, int, int]: # paddr, size, the node's address of the whole bar
     paddr, size, data = self.rpc(RemoteCmd.MAP_BAR, bar=bar, readout_size=8)

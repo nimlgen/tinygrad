@@ -60,7 +60,7 @@ def am_memcpy(st:UOp, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows:
   # the bytes up to the last one that is not zero, then zeros: a command is mostly zeros
   n, data = round_up(len(data), 4), bytes(data).rstrip(b'\0')
   data = data.ljust(end:=round_up(max([len(data), 4] + [o + v.dtype.itemsize for o, v in rows]), 4), b'\0')
-  src = patch(UOp.alloc((end,), dtypes.uint8, device=mem.device, name="am_data"), rows, data)
+  src = patch(UOp.alloc((end,), dtypes.uint8, device=mem.device, name="am_data"), rows, data).index(0)
   dst = UOp.const(off, dtypes.int64)
   st = UOp.cond(am_ok(st), lambda st: ccall(libc.memcpy, mem.after(st).index(dst), src, UOp.const(end, dtypes.uint64)), st)
   if n <= end: return st
