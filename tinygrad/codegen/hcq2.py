@@ -109,7 +109,7 @@ def copy_bytes(dst:UOp, src:UOp, n:int) -> UOp: return UOp.param(0, dtypes.u8, n
 def _is_link_patch(w:UOp) -> bool:
   if w.op is Ops.GETADDR: return unwrap_lane(w.src[0])[0].op is not Ops.PARAM # an input's is runtime
   if w.op is Ops.BUFFER: return w.addrspace is AddrSpace.GLOBAL # a register is written at runtime
-  if w.op in {Ops.LOAD, Ops.CALL, Ops.PARAM}: return False
+  if w.op in {Ops.LOAD, Ops.CALL, Ops.PARAM, Ops.REFPARAM}: return False
   if w.op is Ops.PROGRAM: return True
   return all(_is_link_patch(s) for s in w.src)
 
@@ -181,7 +181,8 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   if not (device:=get_enqueue_dev(call)): return None
 
   from tinygrad.runtime.ops_disk import is_disk_read
-  host, peer, iface = host_of(device), devs[device == devs[0]], (t:=Device.target_for(device)).interface or t.device
+  peer, iface = devs[device == devs[0]], (t:=Device.target_for(device)).interface or t.device
+  host = host_of() if iface.endswith("USB") else host_of(device) # this machine moves usb bytes, whoever submits
   reach = {"PYTHON", "NPY", "DISK"} if iface.endswith("USB") else {iface, "PYTHON"} | ({"DISK"} if is_disk_read(call) else set()) # ops_disk stages it
   if t.device != host and peer not in (device, host) and (host_of(peer) != host or ((o:=Device.target_for(peer)).interface or o.device) not in reach):
     stage = UOp.alloc(src.max_shape, src.dtype, device=host)

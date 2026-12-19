@@ -181,6 +181,7 @@ class CStyleLanguage(Renderer):
       return self[buf]+(f"[{idx.src[0].val}]" if buf.max_numel() > self.gep_arr_threshold else f".{'xyzwabcd'[idx.src[0].val]}")
     return f"({self[buf]}+{self[idx]})"
 
+  def render_def(self, u:UOp, name:str, val:str) -> str: return f"{self.render_type(u)} {name} = {val}"
   def render_buffer(self, x:UOp):
     prefix = f"{self.smem_align}{self.smem_prefix}" if x.addrspace == AddrSpace.LOCAL else ""
     suffix = f"[{x.max_numel()}]"
@@ -264,7 +265,7 @@ class CStyleLanguage(Renderer):
         r[u] = l
       else:
         if u.op not in {Ops.RANGE, Ops.BUFFER, Ops.BINARY} and u.dtype != dtypes.void:
-          l = f"{self.render_type(u)} {r[u]} = {l}" + (";" if u.op is not Ops.SPECIAL else "")
+          l = self.render_def(u, r[u], l) + (";" if u.op is not Ops.SPECIAL else "")
         elif u.op is Ops.CAST: l += ";"  # a discarded value renders as a bare statement
         kernel.append("\n".join("  "*depth + line for line in l.split("\n")))
         if prefix: c[prefix] += 1  # if it was used, increment
@@ -328,6 +329,30 @@ class ClangRenderer(CStyleLanguage):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_cpu import ClangCompiler
     self.compiler = ClangCompiler(target.arch.split(","))
+
+class SDCCRenderer(CStyleLanguage): # C for the 8051: int is 16 bits, data is xdata, a callee is its own program
+  has_local, global_max, packed_args, supports_float4, buffer_prefix = False, (1, 0, 0), True, False, "__xdata "
+  barrier = {None: "", "system": ""}
+  type_map = {**CStyleLanguage.type_map, dtypes.bool: "_Bool", dtypes.i32: "long", dtypes.u32: "unsigned long",
+              dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
+  extra_matcher = pm_narrow_uint
+  string_rewrite = PatternMatcher([
+    (UPat.cvar("c").cast(dtypes.int64), lambda ctx,c: f"({c.val+1}ll-1)" if c.val == dtypes.int64.min else f"{c.val}ll"),
+    (UPat.cvar("c").cast(dtypes.uint64, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ull"),
+    (UPat.cvar("c").cast(dtypes.int32), lambda ctx,c: f"{c.val}l"),
+    (UPat.cvar("c").cast(dtypes.uint32, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ul")]) + base_rewrite
+  stack_page = 0x5C # spills live on sdcc's external stack: this page of xdata, P2 picks it, the node links its pointers
+  def render_def(self, u:UOp, name:str, val:str) -> str: return f"static {self.render_type(u)} {name}; {name} = {val}" # values live in xdata
+  def render_buffer(self, x:UOp): return f"static {super().render_buffer(x)}"
+  def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str: # a kernel's entry points P2 at its stack
+    if not uops[-1].arg.kernel: return super().render_kernel(function_name, kernel, bufs, uops, prefix)
+    body = super().render_kernel(f"{function_name}_body", kernel, bufs, uops, prefix)
+    entry = f"push 0xA0\n mov 0xA0,#{self.stack_page}\n mov _spx,#0\n lcall _{function_name}_body\n pop 0xA0\n ret" # the args stay in dptr
+    return f"{body}\nvoid {function_name}(void) __naked {{ __asm\n {entry}\n__endasm; }}"
+  def __init__(self, target:Target):
+    super().__init__(target)
+    from tinygrad.runtime.support.compiler_cpu import SDCCCompiler
+    self.compiler = SDCCCompiler()
 
 class TCCRenderer(ClangRenderer):
   supports_float4 = False

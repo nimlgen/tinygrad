@@ -1,13 +1,17 @@
-import ctypes, struct, time, functools, itertools
-from typing import cast
+import ctypes, struct, time, functools, itertools, subprocess, tempfile, pathlib, re
+from typing import cast, Callable
 from tinygrad.runtime.autogen import libusb, libc
-from tinygrad.helpers import DEBUG, DEV, to_mv, round_up, ceildiv, to_tuple
+from tinygrad.helpers import DEBUG, DEV, to_mv, round_up, ceildiv, to_tuple, unwrap
 from tinygrad.dtype import dtypes, DType, AddrSpace
-from tinygrad.uop.ops import AxisType, KernelInfo, UOp, UPat, Ops, PatternMatcher, uopfunc
-from tinygrad.device import Buffer, BufferSpec, Compiled, is_iface_usb, host_of
-from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, to_name, get_time_ms
-from tinygrad.runtime.support.memory import MMIOInterface
+from tinygrad.uop.ops import AxisType, KernelInfo, UOp, UPat, Ops, PatternMatcher, uopfunc, graph_rewrite
+from tinygrad.device import Buffer, BufferSpec, Compiled, Device, is_iface_usb, host_of
+from tinygrad.codegen import to_program
+from tinygrad.renderer.cstyle import SDCCRenderer
+from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, to_name, get_time_ms, layout_args, get_call_kernel_args
+from tinygrad.codegen.compile import lower_call
+from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAllocator
 from tinygrad.runtime.support import c
+from tinygrad.runtime.support.compiler_cpu import SDCC, sdcc_runtime
 
 def alloc_cbuffer(sz:int) -> tuple[ctypes.Array, memoryview]: return (buf:=(ctypes.c_ubyte * sz)()), to_mv(ctypes.addressof(buf), sz)
 def checked(fn, msg=None):
@@ -202,10 +206,46 @@ class USBMMIOInterface(MMIOInterface):
   def view(self, offset:int=0, size:int|None=None, fmt=None):
     return USBMMIOInterface(self.usb, self.addr+offset, self.nbytes-offset if size is None else size, fmt=fmt or self.fmt, pcimem=self.pcimem)
 
+@functools.cache
+def asm24(pcibus:str) -> CustomASM24Controller: # one handle per controller: its gpu and its 8051 share it
+  return CustomASM24Controller(USB3(next(d for d, n in USB3.list_devices(0xADD1, 0x0001) + USB3.list_devices(0x3801, 0x0001) if n == pcibus)))
+
+class ASM24Node: # the controller's 8051 runs the programs we link and load into its code ram. the map of its memory is ours
+  def __init__(self, pcibus:str):
+    self.usb, self.bufs, self.code = asm24(pcibus), TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xD000, base=0x3000, wrap=False)
+    self.data = BumpAllocator(SDCCRenderer.stack_page * 0x100 - 0x4000, base=0x4000, wrap=False) # static values of programs
+  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
+    return self.cpu_view(self.bufs.alloc(size), size), []
+  def free_sysmem(self, view:MMIOInterface): self.bufs.free(view.addr)
+  def cpu_view(self, addr:int, size:int) -> MMIOInterface: return USBMMIOInterface(self.usb, addr, size, 'B', pcimem=False)
+
+  @functools.cache # programs of the same code load once
+  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]=()) -> int: # linked at the end of its code and data, then loaded
+    code, data = self.code.base + self.code.ptr, self.data.base + self.data.ptr
+    syms = [f"-Wl-g_{n}={a:#x}" for n, a in links + STACK if f"S _{n} Ref".encode() in lib] # the linker refuses a symbol nobody uses
+    locs = ["--code-loc", hex(code), "--xram-loc", hex(data), "--data-loc", "0x43", "--iram-size", "0x80", "-Wl-bBSEG=2", *syms]
+    with tempfile.TemporaryDirectory() as d:
+      pathlib.Path(d, "p.rel").write_bytes(lib)
+      pathlib.Path(d, "p.lst").touch()
+      ret = subprocess.run([*SDCC, "--nostdlib", "-L", str(sdcc_runtime()), "-l", "xstack", *locs, "p.rel"], cwd=d, capture_output=True, text=True)
+      if ret.returncode or "?ASlink" in ret.stdout: raise RuntimeError(f"8051 link failed: {ret.stdout}{ret.stderr}")
+      ihx, sym = (pathlib.Path(d, f"p.{ext}").read_text() for ext in ("ihx", "map"))
+
+    # the image from its hex records, loaded 512 bytes a transfer
+    recs = [(int(line[3:7], 16) - code, bytes.fromhex(line[9:-2])) for line in ihx.splitlines() if line[7:9] == "00"]
+    image = bytearray(max(at + len(rec) for at, rec in recs))
+    for at, rec in recs: image[at:at + len(rec)] = rec
+    if DEBUG >= 2: print(f"8051 {name}: {len(image)} bytes of code at {code:#x}")
+    for off in range(0, len(image), 512): self.usb.usb.control_write(0xF4, self.code.alloc(n:=len(image[off:off+512])), 1, image[off:off+n])
+    self.data.alloc(int(unwrap(re.search(r"C:\s+([0-9A-F]{8})\s+l_XSEG\s", sym)).group(1), 16))
+    return int(unwrap(re.search(rf"C:\s+([0-9A-F]{{8}})\s+_{name}\s", sym)).group(1), 16)
+
 # *****************
 # 1. placeholders
 
 HALF, CHUNK, SLOT, STREAM = 0x40000, 0x40000 - 512, 0x4000, 1 << 20 # sram half, payload, slot, stream
+STACK = (("spx", 0x40), ("bpx", 0x41), ("bp", 0x42)) # sdcc's external stack pointers in a program's direct ram
+SCRATCH, CLOCK = 0x5DE0, 0x5DF8 # in the 8051's xdata below a program's args at 0x5E00: tlp address, data, read at +0, +8, +16; its ms clock
 HOST_SIZE = 64 + 2 * HALF + STREAM # link, staging, zeros
 
 def usb_host(dev:str) -> UOp: return UOp.extern((HOST_SIZE,), dtypes.uint8, host_of(), to_name(dev, "usb_host"))
@@ -400,9 +440,10 @@ def usb_copy(dst:UOp, src:UOp) -> UOp|None:
   return usb_copy_kernel(dev, cin).call(vram.bitcast(dtypes.uint8), sram:=usb_sram(dev), sram.bitcast(dtypes.uint32) if cin else usb_go(dev),
     usb_cq(dev), usb_fence(dev), UOp.const(host.nbytes(), dtypes.uint64), zero:=UOp.const(0, dtypes.uint64), zero, host)
 
-def usb_copy_rewriter(s:UOp) -> UOp|None:
+def usb_copy_rewriter(s:UOp, host_sides:list[Callable[[UOp], UOp]]|None=None) -> UOp|None:
   call, lin = s.without_after, s.without_after.body
   if not is_iface_usb(dev:=call.src[1].device) or not (copies:=[c for c in lin.src if is_staged(c, dev)]): return None
+  if host_sides is None and is_node(host_of(dev)): return None # the 8051 submits it, the cpu moves the bytes after
 
   # a run: one direction, one table
   runs, nums, n = list[tuple[bool, int, UOp, int]](), list[tuple[int, int]](), 0
@@ -416,16 +457,20 @@ def usb_copy_rewriter(s:UOp) -> UOp|None:
   s = call.replace(src=(lin.replace(src=tuple(next(bound) if is_staged(c, dev) else c for c in lin.src)), call.src[1])).after(*s.src[1:])
 
   # host side, after the submit
-  link = usb_link(dev).after(s)
-  done = UOp.native("usb_begin").call(link, usb_fence(dev), link.index(2).load())
-  for cin, run, table, k in runs:
-    if run: done = UOp.native("usb_drain").call(link.after(done), usb_fence(dev), UOp.const(run + 1, dtypes.uint64)) # a run uses both halves
-    live = UOp.range(link.after(done).index(5).load().eq(0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int) # no trips once failed
-    loop, at = UOp.loop(next(UOp.unique_num), link, live), usb_stack(dtypes.int, 0)
-    i, word = at.after(loop).index(0).load(), usb_fence(dev) if cin else usb_go(dev)
-    sent = UOp.native("usb_send" if cin else "usb_recv").call(link.after(loop), table, i, UOp.const(run, dtypes.int), word)
-    done = at.after(sent).index(0).store(i + 1).backedge(loop, (i + 1 < k) & link.after(sent).index(5).load().eq(0)).end(live)
-  return link.after(done).index(2).store(UOp.const(n, dtypes.uint64))
+  def host_side(dep:UOp) -> UOp:
+    link = usb_link(dev).after(dep)
+    done = UOp.native("usb_begin").call(link, usb_fence(dev), link.index(2).load())
+    for cin, run, table, k in runs:
+      if run: done = UOp.native("usb_drain").call(link.after(done), usb_fence(dev), UOp.const(run + 1, dtypes.uint64)) # a run uses both halves
+      live = UOp.range(link.after(done).index(5).load().eq(0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int) # no trips once failed
+      loop, at = UOp.loop(next(UOp.unique_num), link, live), usb_stack(dtypes.int, 0)
+      i, word = at.after(loop).index(0).load(), usb_fence(dev) if cin else usb_go(dev)
+      sent = UOp.native("usb_send" if cin else "usb_recv").call(link.after(loop), table, i, UOp.const(run, dtypes.int), word)
+      done = at.after(sent).index(0).store(i + 1).backedge(loop, (i + 1 < k) & link.after(sent).index(5).load().eq(0)).end(live)
+    return link.after(done).index(2).store(UOp.const(n, dtypes.uint64))
+  if host_sides is None: return host_side(s)
+  host_sides.append(host_side)
+  return s
 
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), usb_copy)]) + Compiled.pm_prep
 Compiled.pm_encode = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"),
@@ -449,7 +494,116 @@ Compiled.pm_lower += PatternMatcher([
 ])
 
 # *****************
-# 6. bufferize
+# 6. the 8051: a host of the gpu. the cpu loads its programs and runs them with 0xF5, they reach the gpu with the tlp engine
+
+def is_node(dev:str) -> bool: return dev.startswith("CPU:usb:")
+
+def asm24_xdata() -> UOp: # all of an 8051's xdata from address 0: registers and memory are constant addresses
+  p = UOp.param(0, dtypes.uint8, 0x10000, volatile=True)
+  return UOp(Ops.REFPARAM, src=(p.src[0], UOp.const(0, dtypes.uint64)), arg=p.arg)
+
+@uopfunc
+def tlp_send(addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: # n of val's 2 dwords: the registers take address and data big endian
+  sent = (x:=asm24_xdata()).bitcast(dtypes.uint64).index(SCRATCH // 8 + 1).store(val)
+  for k in range(2): # unrolled, scratch offsets stay constants: sdcc drops the high byte of a runtime offset from address 0
+    x = x.after(sent, once:=UOp.range((n > k).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int))
+    x = x.after(x.bitcast(dtypes.uint64).index(SCRATCH // 8).store(addr + 4 * k))
+    rows = [(0xB218 + i, x.index(SCRATCH + (i ^ 3)).load()) for i in range(8)] # the address
+    rows += [(0xB220 + i, x.index(SCRATCH + 8 + 4 * k + (i ^ 3)).load()) for i in range(4)] # the data
+    for off, v in [(0xB210, fmt.cast(dtypes.uint8)), (0xB217, 0x0F), *rows, (0xB296, 7), (0xB254, 0x0F)]:
+      x = x.after(sent:=x.index(off).store(UOp.const(v, dtypes.uint8) if isinstance(v, int) else v))
+    sent = sent.end(once)
+  return sent.sink()
+
+@uopfunc
+def tlp_read(addr:UOp, n:UOp, out:UOp) -> UOp: # n dwords, all ones on an error like a dead pcie device
+  read = x = asm24_xdata()
+  for k in range(2):
+    once = UOp.range((n > k).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
+    sent = tlp_send((addr + 4 * k).after(read, once), UOp.const(0, dtypes.uint64), UOp.const(1, dtypes.int), UOp.const(0x20, dtypes.uint8))
+
+    # poll until it completes or fails
+    status = x.after(loop:=UOp.loop(next(UOp.unique_num), sent)).index(0xB296).load()
+    done = x.after(status.backedge(loop, (status & 3).eq(0)))
+    failed = (done.index(0xB296).load() & 1).ne(0)
+
+    for i in range(4):
+      byte = failed.where(0xFF, done.index(0xB220 + i).load())
+      done = done.after(word:=done.index(SCRATCH + 16 + 4 * k + (i ^ 3)).store(byte))
+    read = word.end(once)
+  return out.index(0).store(x.after(read).bitcast(dtypes.uint64).index(SCRATCH // 8 + 2).load()).sink()
+
+@uopfunc
+def tlp_copy(addr:UOp, src:UOp, n:UOp) -> UOp: # dword by dword, from a buffer or a value
+  i = UOp.range((n // 4).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
+  word = (src if src.addrspace is AddrSpace.ALU else src.bitcast(dtypes.uint32).index(i).load()).cast(dtypes.uint64)
+  return tlp_send(addr + (i * 4).cast(dtypes.uint64), word, UOp.const(1, dtypes.int), UOp.const(0x60, dtypes.uint8)).end(i).sink()
+
+@uopfunc
+def asm24_ms(ms:UOp) -> UOp: # get_time_ms: timer 0 runs a ms at a time, the clock counts it when it is polled
+  expired = UOp.range(((xdata:=asm24_xdata()).index(0xCC11).load() & 3).ne(1).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
+  clock, timer = xdata.bitcast(dtypes.uint64), xdata.after(expired)
+  for off, v in ((0xCC11, 4), (0xCC11, 2), (0xCC10, (timer.index(0xCC10).load() & 0xF8) | 4), (0xCC12, 0), (0xCC13, 2), (0xCC11, 1)):
+    timer = timer.after(timer.index(off).store(UOp.const(v, dtypes.uint8) if isinstance(v, int) else v))
+  ticked = clock.after(timer).index(CLOCK // 8).store(clock.after(timer).index(CLOCK // 8).load() + 1).end(expired)
+  return ms.index(0).store(clock.after(ticked).index(CLOCK // 8).load()).sink()
+
+def tlp_store(b:UOp, idx:UOp, v:UOp) -> UOp: # dword by dword
+  if idx.op is Ops.STACK:
+    stored = tlp_store(b, idx.src[0], v.src[0])
+    for i, w in zip(idx.src[1:], v.src[1:]): stored = tlp_store(b.after(stored), i, w)
+    return stored
+  addr, n = usb_addr(b, idx, v.dtype).after(*usb_deps(b)), UOp.const(v.dtype.itemsize // 4, dtypes.int)
+  return UOp.native("tlp_send").call(addr, v.cast(dtypes.uint64), n)
+
+def tlp_load(b:UOp, idx:UOp, ld:UOp) -> UOp:
+  addr, n, out = usb_addr(b, idx, ld.dtype).after(*usb_deps(b)), UOp.const(ld.dtype.itemsize // 4, dtypes.int), usb_stack(dtypes.uint64)
+  return out.after(UOp.native("tlp_read").call(addr, n, out.index(0))).index(0).load().cast(ld.dtype)
+
+pm_asm24 = PatternMatcher([ # how a program on the 8051 reaches the gpu: native stubs, then their bodies
+  (UPat.native("memcpy").call(UPat.var("dst"), UPat.var("src"), UPat.var("n")), lambda dst, src, n:
+   UOp.native("tlp_copy").call(usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b)), src, n) if is_remote(dst.src[0]) else None),
+  (UPat.native("memset").call(UPat.var("dst"), UPat.const(0).or_casted(), UPat.var("n")), lambda dst, n:
+   UOp.native("tlp_copy").call(usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b)), UOp.const(0, dtypes.uint32), n) \
+     if is_remote(dst.src[0]) else None),
+  (UPat.var("b").index(UPat.var("idx")).store(UPat.var("v")), lambda b, idx, v: tlp_store(b, idx, v) if is_remote(b) else None),
+  (UPat.var("b").index(UPat.var("idx")).load(name="ld"), lambda b, idx, ld: tlp_load(b, idx, ld) if is_remote(b) else None),
+  # the stubs get their bodies
+  (UPat(Ops.CALL, src=(UPat.native("tlp_send"), UPat.var("addr"), UPat.var("val"), UPat.var("n"))),
+   lambda addr, val, n: tlp_send(addr, val, n, UOp.const(0x60, dtypes.uint8))),
+  (UPat(Ops.CALL, src=(UPat.native("tlp_read"), UPat.var("addr"), UPat.var("n"), UPat.var("out"))), lambda addr, n, out: tlp_read(addr, n, out)),
+  (UPat(Ops.CALL, src=(UPat.native("tlp_copy"), UPat.var("addr"), UPat.var("src"), UPat.var("n"))), lambda addr, src, n: tlp_copy(addr, src, n)),
+  (UPat(Ops.CALL, src=(UPat(Ops.SINK, arg=KernelInfo("do_get_time_ms")), UPat.var("ms"))), lambda ms: asm24_ms(ms)),
+])
+
+pm_usb_bind = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"), lambda ctx, s: usb_copy_rewriter(s, ctx))])
+
+def asm24_submit(s:UOp, q:UOp) -> UOp|None: # a batch on the 8051 is its program, the cpu runs it and then moves the copies' bytes
+  if not is_node(q.device): return None
+
+  # the copies are bound in the program, their host sides run here after it
+  host_sides:list[Callable[[UOp], UOp]] = []
+  inner = (call:=s.body.src[0]).replace(src=(graph_rewrite(call.body, pm_usb_bind, ctx=host_sides, walk=True, name="usb copies"), *call.src[1:]))
+
+  # the program, its args are a request in cpu memory
+  call, link_patches = (line:=unwrap(lower_call(inner, pm_asm24))).without_after, line.src[1:] if line.op is Ops.AFTER else ()
+  prg = to_program(call.body, Device.renderer_for(q.device, True))
+  args = layout_args(get_call_kernel_args(call, prg, (q.device,)))
+  req = UOp.alloc((size:=max(o + w.dtype.itemsize for o, w in args),), dtypes.uint8, device=host_of(q.device), name="asm24_args")
+
+  # 0xF5 runs it on the 8051
+  fxn, req = UOp(Ops.GETADDR, src=(prg,), arg=q.device), patch(req.after(*link_patches), args, bytes(size))
+  done = UOp.native("asm24_exec").call(usb_link(call.arg.hcq.device[0]), fxn, req, UOp.const(size, dtypes.int))
+  for host_side in host_sides: done = host_side(done)
+  return done.sink()
+
+Compiled.pm_encode = PatternMatcher([(UPat.sink(arg=KernelInfo("cpu_compute_submit")).call(UPat(name="q"), name="s"), asm24_submit)]) \
+  + Compiled.pm_encode
+Compiled.pm_lower += PatternMatcher([(UPat(Ops.CALL, src=(UPat.native("asm24_exec"), UPat.var("link"), UPat.var("fxn"), UPat.var("req"),
+  UPat.var("n"))), lambda link, fxn, req, n: usb_ctrl(link, 0x40, 0xF5, fxn, 0, req.index(0), n, 30000))]) # it acks once the program is done
+
+# *****************
+# 7. bufferize
 
 def usb_reset(dev):
   host = cast(Buffer, Compiled.link_bufs[to_name(dev.device, "usb_host")])

@@ -5,12 +5,13 @@ from tinygrad.helpers import OSX, unwrap, data64_le, cpu_profile, DEV, select_fi
 from tinygrad.device import Compiled, Program, HostAllocator, BufferSpec, renderer_name
 from tinygrad.renderer import TinyELF
 from tinygrad.runtime.support.c import DLL
-from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer
+from tinygrad.renderer.cstyle import ClangRenderer, TCCRenderer, SDCCRenderer
 from tinygrad.renderer.llvmir import CPULLVMRenderer
 from tinygrad.renderer.nir import LVPRenderer
 from tinygrad.renderer.x86 import X86Renderer
 from tinygrad.runtime.support.elf import jit_loader
 from tinygrad.runtime.support.system import RemotePCIDevice, RemoteCmd
+from tinygrad.runtime.support.usb import ASM24Node
 from tinygrad.runtime.support import remote # noqa: F401
 from tinygrad.runtime.autogen import libc
 
@@ -25,9 +26,10 @@ class CPUProgram(Program['CPUDevice']):
     self.emulator:Any = None
     self.lvp = obj.target.renderer == "LVP"
     self.packer = struct.Struct(''.join(unwrap(dt.fmt) for _, dt in TinyELF.iter_sig(self.signature)))
-    if dev.remote is not None:
+    if isinstance(dev.remote, ASM24Node): self.fxn:Any = dev.remote.load_prog(obj.lib, obj.name, tuple((n, p.fxn) for n, p in links.items()))
+    elif dev.remote is not None:
       link_ids = json.dumps({n:p.fxn for n,p in links.items()}).encode()
-      self.fxn:Any = dev.remote.rpc(RemoteCmd.LOAD_PROG, len(obj.lib), len(link_ids), payload=obj.lib + link_ids)[0]
+      self.fxn = dev.remote.rpc(RemoteCmd.LOAD_PROG, len(obj.lib), len(link_ids), payload=obj.lib + link_ids)[0]
     else:
       self.buf = dev.allocator.alloc(len(obj.lib), BufferSpec(nolru=True))
       loaded = self._load(obj.lib, self.buf.buf)
@@ -62,16 +64,17 @@ class CPUProgram(Program['CPUDevice']):
     return float(unwrap(prof.en) - prof.st) * 1e-6 if wait else None
 
 class CPUDevice(Compiled):
-  renderers = [ClangRenderer, CPULLVMRenderer, LVPRenderer, X86Renderer, TCCRenderer]
+  renderers = [ClangRenderer, CPULLVMRenderer, LVPRenderer, X86Renderer, TCCRenderer, SDCCRenderer]
 
   def __init__(self, device:str=""):
-    self.remote = None
-    if len(parts:=device.split(':')) == 3:
-      self.remote = RemotePCIDevice("CPU", f"remote:{device[4:]}:0", RemotePCIDevice.connect(parts[1], int(parts[2])))
+    self.remote:RemotePCIDevice|ASM24Node|None = None
+    if len(parts:=device.split(':')) == 3 and parts[1] == "usb": self.remote = ASM24Node(device[4:]) # CPU:usb:<bus>, the 8051 of a usb gpu
+    elif len(parts) == 3: self.remote = RemotePCIDevice("CPU", f"remote:{device[4:]}:0", RemotePCIDevice.connect(parts[1], int(parts[2])))
     arch = {'amd64':'x86_64', 'aarch64':'arm64'}.get(m:=platform.machine().lower(), m)+",native"
     host = select_first_inited([TCCRenderer, CPULLVMRenderer, ClangRenderer], "no host renderer", None, DEV.target("CPU", arch=arch))
-    super().__init__(device, HostAllocator(self), CPUProgram, arch=arch, props={"copy": 0, "hcq": renderer_name(type(host), "CPU")})
+    hcq = "SDCC" if isinstance(self.remote, ASM24Node) else renderer_name(type(host), "CPU")
+    super().__init__(device, HostAllocator(self), CPUProgram, arch=arch, props={"copy": 0, "hcq": hcq})
 
   def synchronize(self, timeout:int|None=None):
-    if self.remote is not None: self.remote.rpc(RemoteCmd.PING)
+    if isinstance(self.remote, RemotePCIDevice): self.remote.rpc(RemoteCmd.PING)
     super().synchronize(timeout)

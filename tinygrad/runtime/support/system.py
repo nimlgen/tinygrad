@@ -5,7 +5,7 @@ from tinygrad.device import BufferStorage, Buffer, Device
 from tinygrad.helpers import round_up, getenv, OSX, temp, DEBUG, pluralize, DEV
 from tinygrad.runtime.autogen import libc, pci, vfio
 from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, BumpAllocator, MMIOInterface, TLSFAllocator, MemoryManager
-from tinygrad.runtime.support.usb import USB3, CustomASM24Controller, USBMMIOInterface
+from tinygrad.runtime.support.usb import CustomASM24Controller, USBMMIOInterface, asm24
 
 def filter_visible_devices(devs, device):
   assert (v:=getenv("HCQ_VISIBLE_DEVICES", "")) == "", f"HCQ_VISIBLE_DEVICES={v} is deprecated, use DEV={DEV.target(device, indices=v)} instead"
@@ -286,9 +286,8 @@ class USBPCIDevice(PCIDevice):
   def __init__(self, devpref:str, dev, pcibus):
     self.pcibus = pcibus
     self.lock_fd = System.flock_acquire(f"{devpref.lower()}_{pcibus.lower()}.lock")
-    usb = USB3(dev)
-    if DEBUG >= 1: print(f"am {self.pcibus}: product string: {usb.product!r}")
-    self.usb: CustomASM24Controller = CustomASM24Controller(usb)
+    self.usb, self.host = asm24(pcibus), f"CPU:{pcibus}" if getenv("USB8051") else None # the controller's 8051 can be the gpu's host
+    if DEBUG >= 1: print(f"am {self.pcibus}: product string: {self.usb.usb.product!r}")
     self._bar_info = System.pci_setup_usb_bars(self.usb, gpu_bus=4, mem_base=0x10000000, pref_mem_base=(32 << 30))
     self.sram = BumpAllocator(size=0x80000, wrap=False) # asm24 controller sram
 
@@ -457,7 +456,7 @@ class RemotePCIDevice(PCIDevice):
     return RemotePCIDevice._rpc(self.sock, cmd, *args, dev=self.dev_id, bar=bar, payload=payload, readout_size=readout_size)
 
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
-    n, _, _ = self.rpc(RemoteCmd.MAP_SYSMEM, size, int(contiguous), vaddr)
+    n, _, _ = self.rpc(RemoteCmd.MAP_SYSMEM, round_up(size, mmap.PAGESIZE), int(contiguous), vaddr)
     host_va, *paddrs = struct.unpack(f'<{n // 8}Q', self._recvall(self.sock, n))
     return self.cpu_view(host_va, size), paddrs
   def free_sysmem(self, view:MMIOInterface): self.rpc(RemoteCmd.UNMAP_SYSMEM, view.addr, view.nbytes)

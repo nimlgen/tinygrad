@@ -780,7 +780,7 @@ class PCIIface(PCIIfaceBase):
   def device_fini(self): self.dev_impl.fini()
 
 class USBAllocator(AMDAllocator): # the host program reads another device's memory in place: its bytes are the mapping
-  def map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr, buf.host.mv)
+  def map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr)
   def _unmap(self, mapping:BufferStorage): pass
 
 class USBIface(PCIIface):

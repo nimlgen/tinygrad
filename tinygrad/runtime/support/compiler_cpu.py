@@ -1,4 +1,4 @@
-import subprocess, tempfile, pathlib
+import subprocess, tempfile, pathlib, functools, shutil
 from tinygrad.renderer import Compiler, CompileError
 from tinygrad.helpers import getenv, capstone_flatdump, cpu_objdump
 from tinygrad.runtime.autogen import tcc
@@ -35,6 +35,27 @@ class TCCCompiler(ClangCompiler):
       err = tcc.tcc_compile_string(s, src.encode()) or tcc.tcc_output_file(s, f.name.encode())
       if tcc.tcc_delete(s) or err: raise CompileError("tcc")
       return pathlib.Path(f.name).read_bytes()
+
+SDCC = ["sdcc", "-mmcs51", "--model-large", "--stack-auto", "--xstack"] # locals live on an external stack, direct ram has 64 bytes for programs
+
+@functools.cache
+def sdcc_runtime() -> pathlib.Path: # sdcc ships no --xstack library: build its math and pointer helpers, programs link only this
+  src, out = pathlib.Path(shutil.which("sdcc") or "sdcc").resolve().parents[1] / "share/sdcc/lib/src", pathlib.Path(tempfile.mkdtemp())
+  for f in [f for f in src.glob("_*.c") if f.stem[1:4] in ("mul", "div", "mod", "gpt") and not f.stem.endswith("char")]:
+    subprocess.check_output([*SDCC, "--opt-code-size", "-c", str(f), "-o", str(out / f"{f.stem}.rel")])
+  for asm in ("crtxpush", "crtxpushr0", "crtxpop", "crtxpopr0"):
+    subprocess.check_output(["sdas8051", "-plosgff", str(out / f"{asm}.rel"), str(src / f"mcs51/{asm}.asm")])
+  subprocess.check_output(["sdar", "-rc", str(out / "xstack.lib"), *map(str, out.glob("*.rel"))])
+  return out
+
+class SDCCCompiler(Compiler): # 8051: a relocatable object, the node links it where it loads it
+  def __init__(self): super().__init__("compile_sdcc")
+  def compile(self, src:str) -> bytes:
+    with tempfile.TemporaryDirectory() as d:
+      pathlib.Path(d, "p.c").write_text(src)
+      ret = subprocess.run([*SDCC, "--std-c11", "--opt-code-size", "-c", "p.c", "-o", "p.rel"], cwd=d, capture_output=True)
+      if ret.returncode: raise CompileError(f"sdcc failed:\n{ret.stderr.decode()}")
+      return pathlib.Path(d, "p.rel").read_bytes()
 
 class X86Compiler(Compiler):
   def __init__(self): super().__init__(None)
