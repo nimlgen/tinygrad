@@ -57,10 +57,14 @@ def am_store(st:UOp, mem:UOp, off:UOp|int, val:UOp|int) -> UOp:
   return st.after(am_poke(st, mem.bitcast(dtypes.uint32), UOp.const(off, dtypes.int64) // 4, UOp.const(val, dtypes.uint32)))
 
 def am_memcpy(st:UOp, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows: words of data the program fills in
-  n = len(data:=data.ljust(round_up(len(data), 4), b'\0'))
-  src = patch(UOp.alloc((n,), dtypes.uint8, device=mem.device, name="am_data"), rows, data).index(0)
+  # the bytes up to the last one that is not zero, then zeros: a command is mostly zeros
+  n, data = round_up(len(data), 4), bytes(data).rstrip(b'\0')
+  data = data.ljust(end:=round_up(max([len(data), 4] + [o + v.dtype.itemsize for o, v in rows]), 4), b'\0')
+  src = patch(UOp.alloc((end,), dtypes.uint8, device=mem.device, name="am_data"), rows, data)
   dst = UOp.const(off, dtypes.int64)
-  return UOp.cond(am_ok(st), lambda st: ccall(libc.memcpy, mem.after(st).index(dst), src, UOp.const(n, dtypes.uint64)), st)
+  st = UOp.cond(am_ok(st), lambda st: ccall(libc.memcpy, mem.after(st).index(dst), src, UOp.const(end, dtypes.uint64)), st)
+  if n <= end: return st
+  return UOp.cond(am_ok(st), lambda st: ccall(libc.memset, mem.after(st).index(dst + end), 0, UOp.const(n - end, dtypes.uint64)), st)
 
 def am_sleep(st:UOp, s:float) -> UOp: return UOp.cond(am_ok(st), lambda st: ccall(libc.usleep, UOp.const(int(s * 1e6), dtypes.uint32).after(st)), st)
 
@@ -771,15 +775,11 @@ def sdma_setup_ring(st:UOp, adev, ring_addr:int, ring_size:int, rptr_addr:int, w
 
 def psp_init_sw(adev):
   adev.psp_reg = "regMP0_SMN_C2PMSG" if adev.mp0_ver < (14,0,0) else "regMPASP_SMN_C2PMSG"
-  adev.psp_msg1_paddr = adev.mm.palloc(am.PSP_1_MEG, align=am.PSP_1_MEG, zero=False, boot=True)
   adev.psp_cmd_paddr = adev.mm.palloc(am.PSP_CMD_BUFFER_SIZE, zero=False, boot=True)
   adev.psp_fence_paddr = adev.mm.palloc(am.PSP_FENCE_BUFFER_SIZE, zero=True, boot=True)
   adev.psp_ring_size, adev.psp_ring_paddr = 0x10000, adev.mm.palloc(0x10000, zero=False, boot=True)
-
-  # TMR: the first runtime allocation on both full and partial boots, so the resident TMR keeps the same address
   adev.psp_tmr_paddr, adev.psp_boot_time_tmr = 0, adev.mp0_ver in {(13,0,6), (13,0,14), (14,0,2), (14,0,3)}
   adev.psp_autoload_tmr = adev.mp0_ver not in {(13,0,6), (13,0,14)}
-  if not adev.psp_boot_time_tmr: adev.psp_tmr_paddr = adev.mm.pa_allocator.alloc(am.PSP_TMR_ALIGNMENT, am.PSP_TMR_ALIGNMENT)
 
   # SOS firmware: the components the bootloader loads
   blob, sos_hdr = am_fw(adev, f"psp_{fw_ver(adev.mp0_ver)}_sos.bin", versioned_header='struct_psp_firmware_header')
@@ -787,6 +787,25 @@ def psp_init_sw(adev):
   for i in range(sos_hdr.psp_aux_fw_bin_index if sos_hdr.header.header_version_minor == 1 else sos_hdr.psp_fw_bin_count):
     desc = am.struct_psp_fw_bin_desc.from_address(ctypes.addressof(sos_hdr.psp_fw_bin) + i * ctypes.sizeof(am.struct_psp_fw_bin_desc))
     adev.sos_fw[desc.fw_type] = blob[(start:=desc.offset_bytes + sos_hdr.header.ucode_array_offset_bytes):start+desc.size_bytes]
+
+def psp_fw_blobs(adev) -> list[memoryview]: return [*adev.sos_fw.values(), *[d[1] for d in adev.fw_descs + [adev.smu_psp_desc] if d is not None]]
+
+def psp_alloc_fw(adev): # the firmware the psp reads in place, then the TMR: the TMR grows over what follows it once the psp boots
+  # both full and partial boots allocate the same, so the resident TMR keeps the same address
+  adev.psp_fws = {id(blob): adev.mm.pa_allocator.alloc(round_up(len(blob) + 4, 16), am.PSP_1_MEG) for blob in psp_fw_blobs(adev)}
+  if not adev.psp_boot_time_tmr: adev.psp_tmr_paddr = adev.mm.pa_allocator.alloc(am.PSP_TMR_ALIGNMENT, am.PSP_TMR_ALIGNMENT)
+
+def psp_stage_fw(adev): # python writes each blob to vram before the boot loads it
+  for blob in psp_fw_blobs(adev):
+    assert len(blob) <= am.PSP_1_MEG, f"msg1 buffer is too small {len(blob):#x} > {am.PSP_1_MEG:#x}"
+    data = pad_bytes(bytes(blob) + b'\x00' * 4, 16) # HACK: apple's memcpy requires 16-bytes alignment
+    adev.vram[(paddr:=adev.psp_fws[id(blob)]):paddr + len(data)] = data
+
+def psp_free_fw(adev):
+  for paddr in adev.psp_fws.values(): adev.mm.pa_allocator.free(paddr)
+  adev.psp_fws.clear()
+
+def psp_fw_mc(adev, blob:memoryview) -> int: return adev.mc_base + adev.psp_fws[id(blob)]
 
 def psp_tmr_init(adev): # the tmr size is known after boot: the allocation gets it, at the same address
   if adev.psp_boot_time_tmr: return
@@ -816,31 +835,25 @@ def psp_ring_submit(st:UOp, adev, cmd:am.struct_psp_gfx_cmd_resp, rows=()) -> UO
   return am_fail(st, adev, status.ne(0), RuntimeError(f"PSP command failed {cmd.cmd_id}"))
 
 @uopfunc
-def psp_init_hw(st:UOp, adev) -> UOp:
-  # Start the sos, unless it runs
+def psp_start(st:UOp, adev) -> UOp: # the sos, unless it runs, and its ring
   st, alive = psp_sos_alive(st, adev)
   st = UOp.cond(alive.logical_not(), lambda st: psp_load_sos(st, adev), st)
-  st = st.after(psp_ring_create(st, adev))
+  return st.after(psp_ring_create(st, adev)).sink()
 
-  # The toc gives the tmr size, SMU fw should be loaded before TMR
-  if am.PSP_FW_TYPE_PSP_TOC in adev.sos_fw: st = st.after(psp_load_toc(st, adev))
-  if adev.smu_psp_desc is not None: st = st.after(psp_load_ip_fw(st, adev, *adev.smu_psp_desc))
-  if not adev.psp_boot_time_tmr or not adev.psp_autoload_tmr: st = st.after(psp_setup_tmr(st, adev))
-
-  # Firmware of the other blocks, then the rlc starts with it
-  for fw_types, blob in adev.fw_descs: st = st.after(psp_load_ip_fw(st, adev, fw_types, blob))
+@uopfunc
+def psp_start_rlc(st:UOp, adev) -> UOp: # the rlc starts with the firmware of the other blocks
   if adev.gc_ver >= (11,0,0): return psp_ring_submit(st, adev, am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_AUTOLOAD_RLC)).sink()
-  return st.after(psp_load_ip_fw(st, adev, [am.GFX_FW_TYPE_REG_LIST], adev.sos_fw[am.PSP_FW_TYPE_PSP_RL])).sink()
+  return psp_load_ip_fw(st, adev, [am.GFX_FW_TYPE_REG_LIST], adev.sos_fw[am.PSP_FW_TYPE_PSP_RL])
+
+def psp_init_steps(adev) -> list[tuple]: # each command its own program: the 8051's stack holds a few calls
+  # The toc gives the tmr size, SMU fw should be loaded before TMR
+  steps = [(psp_start,), *[(psp_load_toc,)] * (am.PSP_FW_TYPE_PSP_TOC in adev.sos_fw)]
+  steps += [(psp_load_ip_fw, *adev.smu_psp_desc)] if adev.smu_psp_desc is not None else []
+  steps += [(psp_setup_tmr,)] * (not adev.psp_boot_time_tmr or not adev.psp_autoload_tmr)
+  return steps + [(psp_load_ip_fw, *desc) for desc in adev.fw_descs] + [(psp_start_rlc,)]
 
 @uopfunc
 def psp_wait_for_bootloader(st:UOp, adev) -> UOp: return wait_reg(st, adev, f"{adev.psp_reg}_35", 0x80000000, 0x80000000, msg="BL not ready").sink()
-
-@uopfunc
-def psp_prep_msg1(st:UOp, adev, data:memoryview) -> UOp:
-  assert len(data) <= am.PSP_1_MEG, f"msg1 buffer is too small {len(data):#x} > {am.PSP_1_MEG:#x}"
-  # HACK: apple's memcpy requires 16-bytes alignment
-  st = am_memcpy(st, am_mem(adev, "vram"), adev.psp_msg1_paddr, pad_bytes(bytes(data) + b'\x00' * 4, 16))
-  return st.after(gmc_flush_hdp(st, adev)).sink()
 
 @uopfunc
 def psp_load_sos(st:UOp, adev) -> UOp:
@@ -853,8 +866,8 @@ def psp_load_sos(st:UOp, adev) -> UOp:
     if fw_type not in adev.sos_fw: continue
     if DEBUG >= 2: print(f"am {adev.devfmt}: loading sos component: {am.enum_psp_fw_type.get(fw_type)}")
     st = st.after(psp_wait_for_bootloader(st, adev))
-    st = st.after(psp_prep_msg1(st, adev, adev.sos_fw[fw_type]))
-    st = WREG32(st, adev, f"{adev.psp_reg}_36", (adev.mc_base + adev.psp_msg1_paddr) >> 20)
+    st = st.after(gmc_flush_hdp(st, adev))
+    st = WREG32(st, adev, f"{adev.psp_reg}_36", psp_fw_mc(adev, adev.sos_fw[fw_type]) >> 20)
     st = WREG32(st, adev, f"{adev.psp_reg}_35", compid)
     if compid != am.PSP_BL__LOAD_SOSDRV: st = st.after(psp_wait_for_bootloader(st, adev))
   return wait_cond(st, adev, lambda st: psp_sos_alive(st, adev), msg="sOS failed to start").sink()
@@ -874,20 +887,20 @@ def psp_ring_create(st:UOp, adev) -> UOp:
 
 @uopfunc
 def psp_load_ip_fw(st:UOp, adev, fw_types:list[int], fw_bytes:memoryview) -> UOp:
-  st = st.after(psp_prep_msg1(st, adev, fw_bytes))
+  st = st.after(gmc_flush_hdp(st, adev))
   for fw_type in fw_types:
     if DEBUG >= 2: print(f"am {adev.devfmt}: loading fw: {am.enum_psp_gfx_fw_type.get(fw_type)}")
     cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_IP_FW)
-    cmd.cmd.cmd_load_ip_fw.fw_phy_addr_hi, cmd.cmd.cmd_load_ip_fw.fw_phy_addr_lo = data64(adev.mc_base + adev.psp_msg1_paddr)
+    cmd.cmd.cmd_load_ip_fw.fw_phy_addr_hi, cmd.cmd.cmd_load_ip_fw.fw_phy_addr_lo = data64(psp_fw_mc(adev, fw_bytes))
     cmd.cmd.cmd_load_ip_fw.fw_size, cmd.cmd.cmd_load_ip_fw.fw_type = len(fw_bytes), fw_type
     st = psp_ring_submit(st, adev, cmd)
   return st.sink()
 
 @uopfunc
 def psp_load_toc(st:UOp, adev) -> UOp: # TMR is the size the toc asks for
-  st = st.after(psp_prep_msg1(st, adev, toc:=adev.sos_fw[am.PSP_FW_TYPE_PSP_TOC]))
+  st = st.after(gmc_flush_hdp(st, adev))
   cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_TOC)
-  cmd.cmd.cmd_load_toc.toc_phy_addr_hi, cmd.cmd.cmd_load_toc.toc_phy_addr_lo = data64(adev.mc_base + adev.psp_msg1_paddr)
+  cmd.cmd.cmd_load_toc.toc_phy_addr_hi, cmd.cmd.cmd_load_toc.toc_phy_addr_lo = data64(psp_fw_mc(adev, toc:=adev.sos_fw[am.PSP_FW_TYPE_PSP_TOC]))
   cmd.cmd.cmd_load_toc.toc_size = len(toc)
   st = psp_ring_submit(st, adev, cmd)
   resp = adev.psp_cmd_paddr + am.struct_psp_gfx_cmd_resp.resp.offset
@@ -948,25 +961,24 @@ def am_reset(st:UOp, adev) -> UOp:
   return WCFG(st, pci.PCI_COMMAND, cmd | pci.PCI_COMMAND_MASTER, 2).sink()
 
 # a full boot sets up every block, a partial boot (of a gpu am booted and finalized) keeps these
-FULL_BOOT_FUNCS = [am_reset, soc_init_hw, gmc_init_hw, ih_init_hw, psp_init_hw, smu_init_hw]
 INITHW_FUNCS = [gfx_init_hw, sdma_init_hw]
 CLOCKGATING_FUNCS = [soc_set_clockgating_state, gfx_set_clockgating_state]
 PERF_LEVELS = {"auto": None, "high": -1, "low": 0}
 
+# the boot is programs one after another, each small enough for any host: they share am_state
 @uopfunc
-def am_init_hw(st:UOp, adev) -> UOp:
+def am_boot_state(st:UOp, adev) -> UOp:
   # Boot state: am sets SCRATCH_REG7 to its version once booted, and SCRATCH_REG6 to 0 when finalized cleanly
   st, ver = RREG32(st, adev, "regSCRATCH_REG7")
   st, fini = RREG32(st, adev, "regSCRATCH_REG6")
   st, fault = RREG32(st, adev, gmc_pf_status_reg(adev, "GC"))
   # aqua (gc 9.5.0): full boot over live state can kill the fabric (power cycle recovers); partial boot+reset_mec is the deepest safe reset
   clean = UOp.const(True) if adev.gc_ver == (9,5,0) else fini.eq(0) & fault.eq(0) & st.index(RESET).load().eq(0)
-  partial = ver.eq(VERSION) & clean
-  st = am_set(st, PARTIAL, partial)
+  return am_set(st, PARTIAL, ver.eq(VERSION) & clean).sink()
 
-  # Init hw of the blocks
-  for init_hw in FULL_BOOT_FUNCS: st = UOp.cond(partial.logical_not(), lambda st: init_hw(st, adev), st)
-  for init_hw in INITHW_FUNCS: st = st.after(init_hw(st, adev))
+@uopfunc
+def am_boot_done(st:UOp, adev) -> UOp:
+  partial = st.index(PARTIAL).load().ne(0)
 
   # Boot state for the next boot: the tmr size, the version, a session to finalize. Scratch registers are writable after gfx init
   st = UOp.cond(partial.logical_not(), lambda st: WREG32(st, adev, "regSCRATCH_REG5", st.index(TMR).load()), st)
@@ -980,6 +992,9 @@ def am_init_hw(st:UOp, adev) -> UOp:
   st = st.after(smu_set_clocks(st, adev, PERF_LEVELS[getenv("AM_PERF_LEVEL", "auto" if watts > 0 else "high")]))
   for set_clockgating_state in CLOCKGATING_FUNCS: st = st.after(set_clockgating_state(st, adev))
   return st.sink()
+def am_boot_steps(adev, partial:bool) -> list[tuple]: # the blocks a partial boot keeps run on a full one
+  full = [(am_reset,), (soc_init_hw,), (gmc_init_hw,), (ih_init_hw,), *psp_init_steps(adev), (smu_init_hw,)]
+  return [*full * (not partial), *[(f,) for f in INITHW_FUNCS], (am_boot_done,)]
 
 @uopfunc
 def am_fini_hw(st:UOp, adev) -> UOp:

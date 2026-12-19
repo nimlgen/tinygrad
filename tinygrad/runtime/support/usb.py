@@ -217,8 +217,14 @@ class ASM24Node: # the controller's 8051 runs the programs we link and load into
     self.data = BumpAllocator(SDCCRenderer.stack_page * 0x100 - 0x4000, base=0x4000, wrap=False) # static values of programs
     words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (self.usb.usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
     Compiled.link_bufs[to_name(f"CPU:{pcibus}", "usb_host")] = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
+    self.device = f"CPU:{pcibus}"
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
     return self.cpu_view(self.bufs.alloc(size), size), []
+  def free_programs(self): # all code and data of programs, they load again when they run
+    from tinygrad.engine.realize import runtime_cache
+    self.code.ptr = self.data.ptr = 0
+    ASM24Node.load_prog.cache_clear()
+    for k in [k for k in runtime_cache if k[1] == self.device]: del runtime_cache[k]
   def free_sysmem(self, view:MMIOInterface): self.bufs.free(view.addr)
   def cpu_view(self, addr:int, size:int) -> MMIOInterface: return USBMMIOInterface(self.usb, addr, size, 'B', pcimem=False)
 
@@ -504,31 +510,37 @@ def asm24_xdata() -> UOp: # all of an 8051's xdata from address 0: registers and
   p = UOp.param(0, dtypes.uint8, 0x10000, volatile=True)
   return UOp(Ops.REFPARAM, src=(p.src[0], UOp.const(0, dtypes.uint64)), arg=p.arg)
 
+def tlp_request(x:UOp, addr:UOp, k:int, fmt:UOp) -> UOp: # addr and dword k of the scratch data into the engine, then go: big endian
+  x = x.after(x.bitcast(dtypes.uint64).index(SCRATCH // 8).store(addr))
+  for off, v in [(0xB210, fmt.cast(dtypes.uint8)), (0xB217, (fmt >> 8).cast(dtypes.uint8))]: x = x.after(x.index(off).store(v))
+  # a byte at a time: one byte is live, sdcc keeps the 8051's little stack for the callers
+  for off, src in [(0xB218 + i, SCRATCH + (i ^ 3)) for i in range(8)] + [(0xB220 + i, SCRATCH + 8 + 4 * k + (i ^ 3)) for i in range(4)]:
+    x = x.after(x.index(off).store(x.index(src).load()))
+  for off, go in [(0xB296, 7), (0xB254, 0x0F)]: x = x.after(sent:=x.index(off).store(UOp.const(go, dtypes.uint8)))
+  return sent
+
+def tlp_wait(x:UOp, sent:UOp, limit:int) -> UOp: # poll until the engine is done or failed, at most limit times
+  tries = UOp.placeholder((1,), dtypes.uint16, addrspace=AddrSpace.REG)
+  status = x.after(loop:=UOp.loop(next(UOp.unique_num), tries.after(sent).index(0).store(0))).index(0xB296).load()
+  polled = tries.after(status).index(0).store(tries.after(status).index(0).load() + 1)
+  return polled.backedge(loop, (status & 3).eq(0) & tries.after(polled).index(0).load().ne(limit))
+
 @uopfunc
-def tlp_send(addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: # n of val's 2 dwords, fmt is the tlp type and its byte enables above: big endian
+def tlp_send(addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: # n of val's 2 dwords, fmt is the tlp type and its byte enables above
   sent = (x:=asm24_xdata()).bitcast(dtypes.uint64).index(SCRATCH // 8 + 1).store(val)
   for k in range(2): # unrolled, scratch offsets stay constants: sdcc drops the high byte of a runtime offset from address 0
     x = x.after(sent, once:=UOp.range((n > k).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int))
-    x = x.after(x.bitcast(dtypes.uint64).index(SCRATCH // 8).store(addr + 4 * k))
-    rows = [(0xB218 + i, x.index(SCRATCH + (i ^ 3)).load()) for i in range(8)] # the address
-    rows += [(0xB220 + i, x.index(SCRATCH + 8 + 4 * k + (i ^ 3)).load()) for i in range(4)] # the data
-    for off, v in [(0xB210, fmt.cast(dtypes.uint8)), (0xB217, (fmt >> 8).cast(dtypes.uint8)), *rows, (0xB296, 7), (0xB254, 0x0F)]:
-      x = x.after(sent:=x.index(off).store(UOp.const(v, dtypes.uint8) if isinstance(v, int) else v))
-    sent = sent.end(once)
+    sent = tlp_wait(x, tlp_request(x, addr + 4 * k, k, fmt), 0xFF).end(once) # the engine takes the next request once this one is out
   return sent.sink()
 
 @uopfunc
 def tlp_read(addr:UOp, n:UOp, out:UOp, fmt:UOp, val:UOp) -> UOp: # n dwords of a request with a completion, all ones on an error
   read = x = asm24_xdata()
+  x = x.after(x.bitcast(dtypes.uint64).index(SCRATCH // 8 + 1).store(val))
   for k in range(2):
     once = UOp.range((n > k).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-    sent = tlp_send((addr + 4 * k).after(read, once), val, UOp.const(1, dtypes.int), fmt)
-
-    # poll until it completes or fails
-    status = x.after(loop:=UOp.loop(next(UOp.unique_num), sent)).index(0xB296).load()
-    done = x.after(status.backedge(loop, (status & 3).eq(0)))
-    failed = (done.index(0xB296).load() & 1).ne(0)
-
+    done = x.after(tlp_wait(x, tlp_request(x.after(read, once), addr + 4 * k, 0, fmt), 0xFFFF)) # one that never completes failed
+    failed = (done.index(0xB296).load() & 3).ne(2)
     for i in range(4):
       byte = failed.where(0xFF, done.index(0xB220 + i).load())
       done = done.after(word:=done.index(SCRATCH + 16 + 4 * k + (i ^ 3)).store(byte))

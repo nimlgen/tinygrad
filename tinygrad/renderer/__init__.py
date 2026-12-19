@@ -119,6 +119,7 @@ class Renderer:
   tensor_cores: list[TensorCore] = []
   extra_matcher: PatternMatcher = PatternMatcher([])
   packed_args: bool = False
+  addr_arg: DType = dtypes.uint64 # packed args hold a buffer's address in 8 bytes, the kernel reads it as this
   code_for_op: dict[Ops, Callable] = {}
 
   compiler: Compiler = Compiler()

@@ -2,14 +2,16 @@ from __future__ import annotations
 import ctypes, collections, functools, array
 from types import SimpleNamespace
 from tinygrad.helpers import getenv, DEBUG, to_mv, to_name, to_function_name
-from tinygrad.device import Buffer, BufferSpec, Compiled, host_of
+from tinygrad.device import Buffer, BufferSpec, Compiled, Device, host_of
 from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.amd import AMDReg, import_asic_regs, import_soc
 from tinygrad.runtime.support.memory import MemoryManager
 from tinygrad.runtime.support.system import PCIDevice
-from extra.am2.ip import FAULT, RESET, CFG_FD, CFG_BASE, am_run, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
-from extra.am2.ip import gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw, am_init_hw, am_fini_hw, am_recover_hw
+from tinygrad.runtime.support.usb import ASM24Node
+from extra.am2.ip import FAULT, RESET, PARTIAL, CFG_FD, CFG_BASE, am_run, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
+from extra.am2.ip import gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw, am_fini_hw, am_recover_hw
+from extra.am2.ip import am_boot_state, am_boot_steps, psp_start, psp_alloc_fw, psp_stage_fw, psp_free_fw
 
 # sdma before gfx: psp loads their firmware in this order
 INITSW_FUNCS = [gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw]
@@ -111,6 +113,7 @@ def am_init_sw(pci_dev:PCIDevice) -> SimpleNamespace:
     first_lv=am.AMDGPU_VM_PDB2, va_base=MemoryManager.va_allocator.base, reserve_ptable=not adev.large_bar,
     palloc_ranges=[(1 << (i + 12), (2 << 20) if i >= 9 else 0x1000) for i in range(9 * (3 - am.AMDGPU_VM_PDB2), -1, -1)])
   for init_sw in INITSW_FUNCS: init_sw(adev)
+  psp_alloc_fw(adev)
   return adev
 
 # AM boot process:
@@ -125,10 +128,15 @@ def am_init_sw(pci_dev:PCIDevice) -> SimpleNamespace:
 # To determine if the previous AM session finalized correctly, AM uses regSCRATCH_REG6 as a flag.
 def am_init(pci_dev:PCIDevice) -> SimpleNamespace:
   adev = am_init_sw(pci_dev)
-  am_run(adev, am_init_hw)
+  am_run(adev, am_boot_state)
+  for fn, *args in am_boot_steps(adev, bool(adev.state[PARTIAL])): # a host with little code memory frees each step's programs
+    if fn is psp_start: psp_stage_fw(adev)
+    am_run(adev, fn, *args)
+    if isinstance(node:=getattr(Device[adev.host], "remote", None), ASM24Node): node.free_programs()
 
-  # Booting done: the tmr has its size, mappings flush the tlb
+  # Booting done: the tmr has its size, then the firmware below it goes, mappings flush the tlb
   psp_tmr_init(adev)
+  psp_free_fw(adev)
   adev.mm.on_range_mapped = lambda: am_run(adev, gmc_flush_tlb)
   adev.is_booting = False
   pci_dev.reset_lock(False)

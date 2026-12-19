@@ -335,7 +335,7 @@ class SDCCRenderer(CStyleLanguage): # C for the 8051: int is 16 bits, data is xd
   barrier = {None: "", "system": ""}
   type_map = {**CStyleLanguage.type_map, dtypes.bool: "_Bool", dtypes.i32: "long", dtypes.u32: "unsigned long",
               dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
-  extra_matcher = pm_narrow_uint
+  extra_matcher, addr_arg = pm_narrow_uint, dtypes.uint16 # an address is 2 bytes: an 8 byte value costs sdcc the 8051's little stack
   string_rewrite = PatternMatcher([
     (UPat.cvar("c").cast(dtypes.int64), lambda ctx,c: f"({c.val+1}ll-1)" if c.val == dtypes.int64.min else f"{c.val}ll"),
     (UPat.cvar("c").cast(dtypes.uint64, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ull"),
@@ -351,9 +351,13 @@ class SDCCRenderer(CStyleLanguage): # C for the 8051: int is 16 bits, data is xd
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str: # a kernel's entry points P2 at its stack
     if not uops[-1].arg.kernel: return super().render_kernel(function_name, kernel, bufs, uops, prefix)
     body = super().render_kernel(f"{function_name}_body", kernel, bufs, uops, prefix)
-    # the firmware calls with sp 0x83, too little for sdcc's spills: the stack starts at 0x43, the return address and sp wait at 0x3d-0x3f
-    entry = f"pop 0x3F\n pop 0x3E\n mov 0x3D,sp\n mov sp,#0x42\n push 0xA0\n mov 0xA0,#{self.stack_page}\n mov _spx,#0\n" \
-            f" lcall _{function_name}_body\n pop 0xA0\n mov sp,0x3D\n push 0x3E\n push 0x3F\n ret" # the args stay in dptr
+    # sdcc's spills need all of 0x43-0xff: the firmware's stack (0x3d up to sp, 0x83) waits in the next xdata page, sp and P2 at its
+    # end. sp goes back before the copy back, so an interrupt pushes above it
+    save, copy = f"mov 0xA0,#{self.stack_page + 1}\n mov r0,#0x3D\n mov r1,#0\n", "\n inc r1\n mov a,r0\n inc r0\n cjne a,sp,"
+    entry = f"mov r2,0xA0\n mov 0xA0,#{self.stack_page + 1}\n mov r1,#0xC7\n mov a,sp\n movx @r1,a\n dec r1\n mov a,r2\n movx @r1,a\n" \
+            f" {save}00001$:\n mov a,@r0\n movx @r1,a{copy}00001$\n mov sp,#0x42\n mov 0xA0,#{self.stack_page}\n mov _spx,#0\n" \
+            f" lcall _{function_name}_body\n mov 0xA0,#{self.stack_page + 1}\n mov r1,#0xC7\n movx a,@r1\n mov sp,a\n" \
+            f" {save}00002$:\n movx a,@r1\n mov @r0,a{copy}00002$\n mov r1,#0xC6\n movx a,@r1\n mov 0xA0,a\n ret" # args stay in dptr
     return f"{body}\nvoid {function_name}(void) __naked {{ __asm\n {entry}\n__endasm; }}"
   def __init__(self, target:Target):
     super().__init__(target)
