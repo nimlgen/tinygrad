@@ -11,7 +11,7 @@ from tinygrad.renderer.nir import LVPRenderer
 from tinygrad.renderer.x86 import X86Renderer
 from tinygrad.runtime.support.elf import jit_loader
 from tinygrad.runtime.support.system import RemotePCIDevice, RemoteCmd
-from tinygrad.runtime.support.usb import ASM24Node
+from tinygrad.runtime.support.usb import ASM24Node, ASM24Program
 from tinygrad.runtime.support import remote # noqa: F401
 from tinygrad.runtime.autogen import libc
 
@@ -26,10 +26,9 @@ class CPUProgram(Program['CPUDevice']):
     self.emulator:Any = None
     self.lvp = obj.target.renderer == "LVP"
     self.packer = struct.Struct(''.join(unwrap(dt.fmt) for _, dt in TinyELF.iter_sig(self.signature)))
-    if isinstance(dev.remote, ASM24Node): self.fxn:Any = dev.remote.load_prog(obj.lib, obj.name, tuple((n, p.fxn) for n, p in links.items()))
-    elif dev.remote is not None:
+    if isinstance(dev.remote, RemotePCIDevice):
       link_ids = json.dumps({n:p.fxn for n,p in links.items()}).encode()
-      self.fxn = dev.remote.rpc(RemoteCmd.LOAD_PROG, len(obj.lib), len(link_ids), payload=obj.lib + link_ids)[0]
+      self.fxn:Any = dev.remote.rpc(RemoteCmd.LOAD_PROG, len(obj.lib), len(link_ids), payload=obj.lib + link_ids)[0]
     else:
       self.buf = dev.allocator.alloc(len(obj.lib), BufferSpec(nolru=True))
       loaded = self._load(obj.lib, self.buf.buf)
@@ -73,7 +72,7 @@ class CPUDevice(Compiled):
     arch = {'amd64':'x86_64', 'aarch64':'arm64'}.get(m:=platform.machine().lower(), m)+",native"
     host = select_first_inited([TCCRenderer, CPULLVMRenderer, ClangRenderer], "no host renderer", None, DEV.target("CPU", arch=arch))
     hcq = "SDCC" if isinstance(self.remote, ASM24Node) else renderer_name(type(host), "CPU")
-    super().__init__(device, HostAllocator(self), CPUProgram, arch=arch, props={"copy": 0, "hcq": hcq})
+    super().__init__(device, HostAllocator(self), ASM24Program if hcq == "SDCC" else CPUProgram, arch=arch, props={"copy": 0, "hcq": hcq})
 
   def synchronize(self, timeout:int|None=None):
     if isinstance(self.remote, RemotePCIDevice): self.remote.rpc(RemoteCmd.PING)

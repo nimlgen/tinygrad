@@ -1,11 +1,13 @@
+from __future__ import annotations
 import ctypes, struct, time, functools, itertools, subprocess, tempfile, pathlib, re
 from typing import cast, Callable
 from tinygrad.runtime.autogen import libusb, libc
 from tinygrad.helpers import DEBUG, DEV, to_mv, round_up, ceildiv, to_tuple, unwrap
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import AxisType, KernelInfo, UOp, UPat, Ops, PatternMatcher, uopfunc, graph_rewrite
-from tinygrad.device import Buffer, BufferSpec, Compiled, Device, is_iface_usb, host_of
+from tinygrad.device import Buffer, BufferSpec, Compiled, Device, Program, is_iface_usb, host_of
 from tinygrad.codegen import to_program
+from tinygrad.renderer import TinyELF
 from tinygrad.renderer.cstyle import SDCCRenderer
 from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, to_name, get_time_ms, layout_args, get_call_kernel_args
 from tinygrad.codegen.compile import lower_call
@@ -215,29 +217,29 @@ class ASM24Node: # the controller's 8051 runs the programs we link and load into
   def __init__(self, pcibus:str):
     self.usb, self.bufs, self.code = asm24(pcibus), TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xD000, base=0x3000, wrap=False)
     self.data = BumpAllocator(SDCCRenderer.stack_page * 0x100 - 0x4000, base=0x4000, wrap=False) # static values of programs
+    self.loaded, self.gen = dict[tuple[bytes, str, tuple[tuple[str, int], ...]], int](), 0 # programs in the code ram, dropped all at once
     words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (self.usb.usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
     Compiled.link_bufs[to_name(f"CPU:{pcibus}", "usb_host")] = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
-    self.device = f"CPU:{pcibus}"
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
     return self.cpu_view(self.bufs.alloc(size), size), []
-  def free_programs(self): # all code and data of programs, they load again when they run
-    from tinygrad.engine.realize import runtime_cache
-    self.code.ptr = self.data.ptr = 0
-    ASM24Node.load_prog.cache_clear()
-    for k in [k for k in runtime_cache if k[1] == self.device]: del runtime_cache[k]
   def free_sysmem(self, view:MMIOInterface): self.bufs.free(view.addr)
   def cpu_view(self, addr:int, size:int) -> MMIOInterface: return USBMMIOInterface(self.usb, addr, size, 'B', pcimem=False)
 
-  @functools.cache # programs of the same code load once
-  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]=()) -> int: # linked at the end of its code and data, then loaded
+  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int|None: # linked at the end of its code and data, then loaded
+    if (addr:=self.loaded.get(key:=(lib, name, links))) is not None: return addr # programs of the same code load once
     code, data = self.code.base + self.code.ptr, self.data.base + self.data.ptr
     syms = [f"-Wl-g_{n}={a:#x}" for n, a in links if f"S _{n} Ref".encode() in lib] # the linker refuses a symbol nobody uses
-    locs = ["--code-loc", hex(code), "--xram-loc", hex(data), "--data-loc", "0x43", "--iram-size", "0x80", "-Wl-bBSEG=2", *syms]
+    locs = ["--code-loc", hex(code), "--xram-loc", hex(data), "--xram-size", hex(self.data.base + self.data.size), "--data-loc", "0x43",
+            "--iram-size", "0x80", "-Wl-bBSEG=2", *syms]
     with tempfile.TemporaryDirectory() as d:
       pathlib.Path(d, "p.rel").write_bytes(lib)
       pathlib.Path(d, "p.lst").touch()
       ret = subprocess.run([*SDCC, "--nostdlib", "-L", str(sdcc_runtime()), "-l", "xstack", *locs, "p.rel"], cwd=d, capture_output=True, text=True)
-      if ret.returncode or "?ASlink" in ret.stdout: raise RuntimeError(f"8051 link failed: {ret.stdout}{ret.stderr}")
+      if ret.returncode or "?ASlink" in ret.stdout: # past the end of the code ram or the xram: every program goes, the caller loads them again
+        if code == self.code.base: raise RuntimeError(f"8051 link failed: {ret.stdout}{ret.stderr}")
+        self.code.ptr, self.data.ptr, self.gen = 0, 0, self.gen + 1
+        self.loaded.clear()
+        return None
       ihx, sym = (pathlib.Path(d, f"p.{ext}").read_text() for ext in ("ihx", "map"))
 
     # the image from its hex records, loaded 512 bytes a transfer
@@ -247,7 +249,17 @@ class ASM24Node: # the controller's 8051 runs the programs we link and load into
     if DEBUG >= 2: print(f"8051 {name}: {len(image)} bytes of code at {code:#x}")
     for off in range(0, len(image), 512): self.usb.usb.control_write(0xF4, self.code.alloc(n:=len(image[off:off+512])), 1, image[off:off+n])
     self.data.alloc(int(unwrap(re.search(r"C:\s+([0-9A-F]{8})\s+l_XSEG\s", sym)).group(1), 16))
-    return int(unwrap(re.search(rf"C:\s+([0-9A-F]{{8}})\s+_{name}\s", sym)).group(1), 16)
+    self.loaded[key] = int(unwrap(re.search(rf"C:\s+([0-9A-F]{{8}})\s+_{name}\s", sym)).group(1), 16)
+    return self.loaded[key]
+
+class ASM24Program(Program): # an 8051 program, loaded when a link asks for its address
+  def __init__(self, dev, obj:TinyELF, links:dict[str, ASM24Program]): self.node, self.obj, self.links = dev.remote, obj, links
+  @property
+  def fxn(self) -> int:
+    for _ in range(2): # the programs it calls first. a load that did not fit dropped them all: they load again
+      gen, links = self.node.gen, tuple((n, p.fxn) for n, p in self.links.items())
+      if gen == self.node.gen and (addr:=self.node.load_prog(self.obj.lib, self.obj.name, links)) is not None: return addr
+    raise RuntimeError(f"8051 {self.obj.name}: the program and the ones it calls do not fit in the code ram")
 
 # *****************
 # 1. placeholders

@@ -788,7 +788,10 @@ class USBIface(PCIIface):
     if dev_id >= len(visible:=filter_visible_devices(USB3.list_devices(0xADD1, 0x0001) + USB3.list_devices(0x3801, 0x0001), "AMD")):
       raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(visible))} available)")
     self.dev, self.pci_dev, self.vram_bar, self.count = dev, USBPCIDevice("AM", *visible[dev_id]), 0, len(visible)
-    self.dev_impl = AMDev(self.pci_dev)
+    if self.host is None: self.dev_impl = AMDev(self.pci_dev)
+    else: # a gpu with a node host is booted and driven by am2's programs on the node
+      from extra.am2.amdev import AM2Dev
+      self.dev_impl = AM2Dev(self.pci_dev)
     self._compute_props()
 
   @functools.cached_property

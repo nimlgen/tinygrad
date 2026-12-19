@@ -2,14 +2,14 @@ from __future__ import annotations
 import ctypes, collections, functools, array
 from types import SimpleNamespace
 from tinygrad.helpers import getenv, DEBUG, to_mv, to_name, to_function_name
-from tinygrad.device import Buffer, BufferSpec, Compiled, Device, host_of
+from tinygrad.device import Buffer, BufferSpec, Compiled, host_of
 from tinygrad.runtime.autogen import pci
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.amd import AMDReg, import_asic_regs, import_soc
 from tinygrad.runtime.support.memory import MemoryManager
 from tinygrad.runtime.support.system import PCIDevice
-from tinygrad.runtime.support.usb import ASM24Node
 from extra.am2.ip import FAULT, RESET, PARTIAL, CFG_FD, CFG_BASE, am_run, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
+from extra.am2.ip import gfx_setup_ring, sdma_setup_ring
 from extra.am2.ip import gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw, am_fini_hw, am_recover_hw
 from extra.am2.ip import am_boot_state, am_boot_steps, psp_start, psp_alloc_fw, psp_stage_fw, psp_free_fw
 
@@ -129,10 +129,9 @@ def am_init_sw(pci_dev:PCIDevice) -> SimpleNamespace:
 def am_init(pci_dev:PCIDevice) -> SimpleNamespace:
   adev = am_init_sw(pci_dev)
   am_run(adev, am_boot_state)
-  for fn, *args in am_boot_steps(adev, bool(adev.state[PARTIAL])): # a host with little code memory frees each step's programs
+  for fn, *args in am_boot_steps(adev, bool(adev.state[PARTIAL])):
     if fn is psp_start: psp_stage_fw(adev)
     am_run(adev, fn, *args)
-    if isinstance(node:=getattr(Device[adev.host], "remote", None), ASM24Node): node.free_programs()
 
   # Booting done: the tmr has its size, then the firmware below it goes, mappings flush the tlb
   psp_tmr_init(adev)
@@ -155,3 +154,17 @@ def am_recover(adev, force=False) -> bool:
   am_run(adev, am_recover_hw)
   if DEBUG >= 3: print(f"am {adev.devfmt}: Recovery complete")
   return True
+
+class AM2Dev: # what ops_amd reads of an am device, booted and driven by am2's programs
+  def __init__(self, pci_dev:PCIDevice):
+    self.adev = adev = am_init(pci_dev)
+    self.mm, self.ip_ver, self.gc_info, self.doorbell64, self.is_vf = adev.mm, adev.ip_ver, adev.gc_info, adev.doorbell64, False
+    self.gfx = SimpleNamespace(xccs=adev.xccs, setup_ring=lambda *args: am_run(adev, gfx_setup_ring, *args))
+    self.sdma = SimpleNamespace(setup_ring=lambda *args: am_run(adev, sdma_setup_ring, *args))
+    self.ih = SimpleNamespace(interrupt_handler=lambda: ih_interrupt_handler(adev))
+  @property
+  def is_err_state(self) -> bool: return bool(self.adev.state[FAULT])
+  def is_hive(self) -> bool: return self.adev.is_hive
+  def paddr2xgmi(self, paddr:int) -> int: return self.adev.paddr_base + paddr
+  def recover(self, force=False) -> bool: return am_recover(self.adev, force)
+  def fini(self): am_fini(self.adev)
