@@ -98,7 +98,7 @@ class USB3:
 
 class CustomASM24Controller:
   def __init__(self, usb:USB3):
-    self.usb = usb
+    self.usb, self.cfg_writes = usb, list[tuple[int, int, int, int]]()
 
     # Custom firmware now boots with PCIe off. Power it on before probing the link.
     ltssm = self.read(0xB450, 1)[0]
@@ -141,6 +141,7 @@ class CustomASM24Controller:
 
   def pcie_cfg_req(self, byte_addr:int, bus:int=1, dev:int=0, fn:int=0, value:int|None=None, size:int=4):
     assert byte_addr >> 12 == 0 and bus >> 8 == 0 and dev >> 5 == 0 and fn >> 3 == 0
+    if value is not None: self.cfg_writes.append((bus, byte_addr, value, size)) # the setup a reset of the gpu takes, its host writes it again
     fmt_type = (0x44 if value is not None else 0x4) | int(bus > 0)
     address = (bus << 24) | (dev << 19) | (fn << 16) | (byte_addr & 0xfff)
     return self.pcie_request(fmt_type, address, value, size)
@@ -214,6 +215,8 @@ class ASM24Node: # the controller's 8051 runs the programs we link and load into
   def __init__(self, pcibus:str):
     self.usb, self.bufs, self.code = asm24(pcibus), TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xD000, base=0x3000, wrap=False)
     self.data = BumpAllocator(SDCCRenderer.stack_page * 0x100 - 0x4000, base=0x4000, wrap=False) # static values of programs
+    words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (self.usb.usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
+    Compiled.link_bufs[to_name(f"CPU:{pcibus}", "usb_host")] = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
     return self.cpu_view(self.bufs.alloc(size), size), []
   def free_sysmem(self, view:MMIOInterface): self.bufs.free(view.addr)
@@ -222,7 +225,7 @@ class ASM24Node: # the controller's 8051 runs the programs we link and load into
   @functools.cache # programs of the same code load once
   def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]=()) -> int: # linked at the end of its code and data, then loaded
     code, data = self.code.base + self.code.ptr, self.data.base + self.data.ptr
-    syms = [f"-Wl-g_{n}={a:#x}" for n, a in links + STACK if f"S _{n} Ref".encode() in lib] # the linker refuses a symbol nobody uses
+    syms = [f"-Wl-g_{n}={a:#x}" for n, a in links if f"S _{n} Ref".encode() in lib] # the linker refuses a symbol nobody uses
     locs = ["--code-loc", hex(code), "--xram-loc", hex(data), "--data-loc", "0x43", "--iram-size", "0x80", "-Wl-bBSEG=2", *syms]
     with tempfile.TemporaryDirectory() as d:
       pathlib.Path(d, "p.rel").write_bytes(lib)
@@ -244,7 +247,6 @@ class ASM24Node: # the controller's 8051 runs the programs we link and load into
 # 1. placeholders
 
 HALF, CHUNK, SLOT, STREAM = 0x40000, 0x40000 - 512, 0x4000, 1 << 20 # sram half, payload, slot, stream
-STACK = (("spx", 0x40), ("bpx", 0x41), ("bp", 0x42)) # sdcc's external stack pointers in a program's direct ram
 SCRATCH, CLOCK = 0x5DE0, 0x5DF8 # in the 8051's xdata below a program's args at 0x5E00: tlp address, data, read at +0, +8, +16; its ms clock
 HOST_SIZE = 64 + 2 * HALF + STREAM # link, staging, zeros
 
@@ -503,24 +505,24 @@ def asm24_xdata() -> UOp: # all of an 8051's xdata from address 0: registers and
   return UOp(Ops.REFPARAM, src=(p.src[0], UOp.const(0, dtypes.uint64)), arg=p.arg)
 
 @uopfunc
-def tlp_send(addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: # n of val's 2 dwords: the registers take address and data big endian
+def tlp_send(addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: # n of val's 2 dwords, fmt is the tlp type and its byte enables above: big endian
   sent = (x:=asm24_xdata()).bitcast(dtypes.uint64).index(SCRATCH // 8 + 1).store(val)
   for k in range(2): # unrolled, scratch offsets stay constants: sdcc drops the high byte of a runtime offset from address 0
     x = x.after(sent, once:=UOp.range((n > k).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int))
     x = x.after(x.bitcast(dtypes.uint64).index(SCRATCH // 8).store(addr + 4 * k))
     rows = [(0xB218 + i, x.index(SCRATCH + (i ^ 3)).load()) for i in range(8)] # the address
     rows += [(0xB220 + i, x.index(SCRATCH + 8 + 4 * k + (i ^ 3)).load()) for i in range(4)] # the data
-    for off, v in [(0xB210, fmt.cast(dtypes.uint8)), (0xB217, 0x0F), *rows, (0xB296, 7), (0xB254, 0x0F)]:
+    for off, v in [(0xB210, fmt.cast(dtypes.uint8)), (0xB217, (fmt >> 8).cast(dtypes.uint8)), *rows, (0xB296, 7), (0xB254, 0x0F)]:
       x = x.after(sent:=x.index(off).store(UOp.const(v, dtypes.uint8) if isinstance(v, int) else v))
     sent = sent.end(once)
   return sent.sink()
 
 @uopfunc
-def tlp_read(addr:UOp, n:UOp, out:UOp) -> UOp: # n dwords, all ones on an error like a dead pcie device
+def tlp_read(addr:UOp, n:UOp, out:UOp, fmt:UOp, val:UOp) -> UOp: # n dwords of a request with a completion, all ones on an error
   read = x = asm24_xdata()
   for k in range(2):
     once = UOp.range((n > k).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-    sent = tlp_send((addr + 4 * k).after(read, once), UOp.const(0, dtypes.uint64), UOp.const(1, dtypes.int), UOp.const(0x20, dtypes.uint8))
+    sent = tlp_send((addr + 4 * k).after(read, once), val, UOp.const(1, dtypes.int), fmt)
 
     # poll until it completes or fails
     status = x.after(loop:=UOp.loop(next(UOp.unique_num), sent)).index(0xB296).load()
@@ -537,7 +539,7 @@ def tlp_read(addr:UOp, n:UOp, out:UOp) -> UOp: # n dwords, all ones on an error 
 def tlp_copy(addr:UOp, src:UOp, n:UOp) -> UOp: # dword by dword, from a buffer or a value
   i = UOp.range((n // 4).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
   word = (src if src.addrspace is AddrSpace.ALU else src.bitcast(dtypes.uint32).index(i).load()).cast(dtypes.uint64)
-  return tlp_send(addr + (i * 4).cast(dtypes.uint64), word, UOp.const(1, dtypes.int), UOp.const(0x60, dtypes.uint8)).end(i).sink()
+  return tlp_send(addr + (i * 4).cast(dtypes.uint64), word, UOp.const(1, dtypes.int), UOp.const(0x0F60, dtypes.uint16)).end(i).sink()
 
 @uopfunc
 def asm24_ms(ms:UOp) -> UOp: # get_time_ms: timer 0 runs a ms at a time, the clock counts it when it is polled
@@ -547,6 +549,12 @@ def asm24_ms(ms:UOp) -> UOp: # get_time_ms: timer 0 runs a ms at a time, the clo
     timer = timer.after(timer.index(off).store(UOp.const(v, dtypes.uint8) if isinstance(v, int) else v))
   ticked = clock.after(timer).index(CLOCK // 8).store(clock.after(timer).index(CLOCK // 8).load() + 1).end(expired)
   return ms.index(0).store(clock.after(ticked).index(CLOCK // 8).load()).sink()
+
+@uopfunc
+def asm24_usleep(us:UOp) -> UOp: # a ms at a time, rounded up
+  start = get_time_ms(us)
+  now = get_time_ms(loop:=UOp.loop(next(UOp.unique_num), start))
+  return now.backedge(loop, now - start < (us.cast(dtypes.uint64) + 999) // 1000).sink()
 
 def tlp_addr(b:UOp, idx:UOp, dt:DType) -> UOp: # a constant offset goes in the address arg: batches share their program
   return (b.shrink(((idx.arg, idx.arg + 1),)).getaddr("CPU") if idx.op is Ops.CONST else usb_addr(b, idx, dt)).after(*usb_deps(b))
@@ -563,20 +571,43 @@ def tlp_load(b:UOp, idx:UOp, ld:UOp) -> UOp:
   addr, n, out = tlp_addr(b, idx, ld.dtype), UOp.const(ld.dtype.itemsize // 4, dtypes.int), usb_stack(dtypes.uint64)
   return out.after(UOp.native("tlp_read").call(addr, n, out.index(0))).index(0).load().cast(ld.dtype)
 
+def on_pcie(b:UOp) -> bool: # a usb gpu's memory, or the memory of the 8051's that is volatile: what python mapped of the gpu
+  return is_remote(b) or ((p:=b.storage_base).op in (Ops.PARAM, Ops.EXTERN) and is_node(p.device or "") and p.arg.volatile)
+
+@uopfunc
+def tlp_cfg(off:UOp, val:UOp, n:UOp, fmt:UOp, out:UOp) -> UOp: # n bytes of config space at off (its bus above): a type 1 request past bus 0
+  shift, read = ((off & 3) * 8).cast(dtypes.uint32), usb_stack(dtypes.uint64)
+  be = ((UOp.const(1, dtypes.uint16) << n.cast(dtypes.uint16)) - 1) << (off & 3).cast(dtypes.uint16)
+  fmt = fmt.cast(dtypes.uint16) | (off >> 24).ne(0).cast(dtypes.uint16) | (be << 8)
+  done = tlp_read((off & ~3).cast(dtypes.uint64), UOp.const(1, dtypes.int), read.index(0), fmt, (val << shift).cast(dtypes.uint64))
+  mask = ((UOp.const(1, dtypes.uint64) << (n.cast(dtypes.uint64) * 8)) - 1).cast(dtypes.uint32)
+  return out.index(0).store((read.after(done).index(0).load().cast(dtypes.uint32) >> shift) & mask).sink()
+
+def cfg_rw(buf:UOp, n:UOp, off:UOp, fmt:int) -> UOp: # pread and pwrite of the gpu's config space, the word is in buf
+  val, out = buf.load().cast(dtypes.uint32) if fmt & 0x40 else UOp.const(0, dtypes.uint32), usb_stack(dtypes.uint32)
+  done = UOp.native("tlp_cfg").call(off, val, n.cast(dtypes.uint8), UOp.const(fmt, dtypes.uint8), out.index(0))
+  return buf.store(out.after(done).index(0).load().cast(buf.dtype))
+
 pm_asm24 = PatternMatcher([ # how a program on the 8051 reaches the gpu: native stubs, then their bodies
   (UPat.native("memcpy").call(UPat.var("dst"), UPat.var("src"), UPat.var("n")), lambda dst, src, n:
-   UOp.native("tlp_copy").call(usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b)), src, n) if is_remote(dst.src[0]) else None),
+   UOp.native("tlp_copy").call(usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b)), src, n) if on_pcie(dst.src[0]) else None),
   (UPat.native("memset").call(UPat.var("dst"), UPat.const(0).or_casted(), UPat.var("n")), lambda dst, n:
    UOp.native("tlp_copy").call(usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b)), UOp.const(0, dtypes.uint32), n) \
-     if is_remote(dst.src[0]) else None),
-  (UPat.var("b").index(UPat.var("idx")).store(UPat.var("v")), lambda b, idx, v: tlp_store(b, idx, v) if is_remote(b) else None),
-  (UPat.var("b").index(UPat.var("idx")).load(name="ld"), lambda b, idx, ld: tlp_load(b, idx, ld) if is_remote(b) else None),
+     if on_pcie(dst.src[0]) else None),
+  (UPat.native("pread").call(UPat(), UPat.var("buf"), UPat.var("n"), UPat.var("off")), lambda buf, n, off: cfg_rw(buf, n, off, 0x04)),
+  (UPat.native("pwrite").call(UPat(), UPat.var("buf"), UPat.var("n"), UPat.var("off")), lambda buf, n, off: cfg_rw(buf, n, off, 0x44)),
+  (UPat.var("b").index(UPat.var("idx")).store(UPat.var("v")), lambda b, idx, v: tlp_store(b, idx, v) if on_pcie(b) else None),
+  (UPat.var("b").index(UPat.var("idx")).load(name="ld"), lambda b, idx, ld: tlp_load(b, idx, ld) if on_pcie(b) else None),
   # the stubs get their bodies
   (UPat(Ops.CALL, src=(UPat.native("tlp_send"), UPat.var("addr"), UPat.var("val"), UPat.var("n"))),
-   lambda addr, val, n: tlp_send(addr, val, n, UOp.const(0x60, dtypes.uint8))),
-  (UPat(Ops.CALL, src=(UPat.native("tlp_read"), UPat.var("addr"), UPat.var("n"), UPat.var("out"))), lambda addr, n, out: tlp_read(addr, n, out)),
+   lambda addr, val, n: tlp_send(addr, val, n, UOp.const(0x0F60, dtypes.uint16))),
+  (UPat(Ops.CALL, src=(UPat.native("tlp_read"), UPat.var("addr"), UPat.var("n"), UPat.var("out"))),
+   lambda addr, n, out: tlp_read(addr, n, out, UOp.const(0x0F20, dtypes.uint16), UOp.const(0, dtypes.uint64))),
+  (UPat(Ops.CALL, src=(UPat.native("tlp_cfg"), UPat.var("off"), UPat.var("val"), UPat.var("n"), UPat.var("fmt"), UPat.var("out"))),
+   lambda off, val, n, fmt, out: tlp_cfg(off, val, n, fmt, out)),
   (UPat(Ops.CALL, src=(UPat.native("tlp_copy"), UPat.var("addr"), UPat.var("src"), UPat.var("n"))), lambda addr, src, n: tlp_copy(addr, src, n)),
   (UPat(Ops.CALL, src=(UPat(Ops.SINK, arg=KernelInfo("do_get_time_ms")), UPat.var("ms"))), lambda ms: asm24_ms(ms)),
+  (UPat.native("usleep").call(UPat.var("us")), lambda us: asm24_usleep(us)),
 ])
 
 pm_usb_bind = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"), lambda ctx, s: usb_copy_rewriter(s, ctx))])
@@ -596,7 +627,7 @@ def asm24_submit(s:UOp, q:UOp) -> UOp|None: # a batch on the 8051 is its program
 
   # 0xF5 runs it on the 8051
   fxn, req = UOp(Ops.GETADDR, src=(prg,), arg=q.device), patch(req.after(*link_patches), args, bytes(size))
-  done = UOp.native("asm24_exec").call(usb_link(call.arg.hcq.device[0]), fxn, req, UOp.const(size, dtypes.int))
+  done = UOp.native("asm24_exec").call(usb_link(q.device), fxn, req, UOp.const(size, dtypes.int))
   for host_side in host_sides: done = host_side(done)
   return done.sink()
 

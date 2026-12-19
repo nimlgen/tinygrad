@@ -1,6 +1,7 @@
 from __future__ import annotations
 import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools
 import fcntl
+from types import SimpleNamespace
 from tinygrad.device import BufferStorage, Buffer, Device
 from tinygrad.helpers import round_up, getenv, OSX, temp, DEBUG, pluralize, DEV
 from tinygrad.runtime.autogen import libc, pci, vfio
@@ -288,7 +289,9 @@ class USBPCIDevice(PCIDevice):
     self.lock_fd = System.flock_acquire(f"{devpref.lower()}_{pcibus.lower()}.lock")
     self.usb, self.host = asm24(pcibus), f"CPU:{pcibus}" if getenv("USB8051") else None # the controller's 8051 can be the gpu's host
     if DEBUG >= 1: print(f"am {self.pcibus}: product string: {self.usb.usb.product!r}")
+    self.usb.cfg_writes = []
     self._bar_info = System.pci_setup_usb_bars(self.usb, gpu_bus=4, mem_base=0x10000000, pref_mem_base=(32 << 30))
+    self.cfg_setup = [(((bus - 4) << 24) + off, val, size) for bus, off, val, size in self.usb.cfg_writes] # at the gpu's config, bus 4
     self.sram = BumpAllocator(size=0x80000, wrap=False) # asm24 controller sram
 
   def dma_view(self, ctrl_addr, size): return USBMMIOInterface(self.usb, ctrl_addr, size, fmt='B', pcimem=False)
@@ -297,6 +300,7 @@ class USBPCIDevice(PCIDevice):
 
   def read_config(self, offset:int, size:int): return self.usb.pcie_cfg_req(offset, bus=4, dev=0, fn=0, size=size)
   def write_config(self, offset:int, value:int, size:int): self.usb.pcie_cfg_req(offset, bus=4, dev=0, fn=0, value=value, size=size)
+  def region(self, idx:int=vfio.VFIO_PCI_CONFIG_REGION_INDEX): return SimpleNamespace(fd=-1), 4 << 24 # the host's config reads go to bus 4
 
   def bar_info(self, bar_idx:int) -> tuple[int, int]: return self._bar_info[bar_idx]  # type: ignore[override]
   def bar_size(self, bar_idx:int) -> int: return self._bar_info[bar_idx][1]

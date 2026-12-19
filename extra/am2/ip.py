@@ -11,7 +11,8 @@ from tinygrad.runtime.support import memory
 from tinygrad.runtime.support.amd import import_module
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear
-from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch
+from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch, make_submit, queue_param
+from tinygrad.device import host_of
 
 AM_DEBUG, VERSION = getenv("AM_DEBUG", 0), 0xA000000D
 
@@ -21,12 +22,15 @@ AM_DEBUG, VERSION = getenv("AM_DEBUG", 0), 0xA000000D
 ERR, RET, TMR, PARTIAL, FAULT, RESET, CFG_FD, CFG_BASE = range(8)
 
 def am_state(adev) -> UOp: return UOp.extern((8,), dtypes.uint64, adev.host, to_name(adev.device, "am_state"))
-def am_mem(adev, name:str) -> UOp: return UOp.extern((getattr(adev, name).nbytes,), dtypes.uint8, adev.host, to_name(adev.device, f"am_{name}"))
+def am_mem(adev, name:str) -> UOp: # the gpu's memory: volatile, a host that is not the cpu reaches it over pcie
+  mem = UOp.extern((getattr(adev, name).nbytes,), dtypes.uint8, adev.host, to_name(adev.device, f"am_{name}"))
+  return mem.replace(arg=dataclasses.replace(mem.arg, volatile=True))
 def am_ok(st:UOp) -> UOp: return st.index(ERR).load().eq(0)
 def am_set(st:UOp, word:int, val:UOp|int) -> UOp: return st.after(st.index(word).store(UOp.const(val, dtypes.uint64)))
 
 def am_run(adev, fn, *args) -> int: # run a uopfunc of the gpu on the cpu it is on: raise its first error, or give its RET
   call = UOp.sink(fn(am_state(adev), adev, *args), arg=KernelInfo(f"am_{fn.__name__}", optimized=True)).call()
+  if host_of(adev.host) != adev.host: call = UOp.sink(make_submit(call, q=queue_param(adev.host, "COMPUTE:0"), deps=()), arg=call.body.arg).call()
   run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True)), update_stats=False)
   if (code:=adev.state[ERR]) == 0: return adev.state[RET]
   adev.state[ERR] = 0
@@ -60,14 +64,18 @@ def am_memcpy(st:UOp, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows:
 
 def am_sleep(st:UOp, s:float) -> UOp: return UOp.cond(am_ok(st), lambda st: ccall(libc.usleep, UOp.const(int(s * 1e6), dtypes.uint32).after(st)), st)
 
-def RCFG(st:UOp, off:int, size:int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the pci config space, pwrite writes val
+def RCFG(st:UOp, off:UOp|int, size:UOp|int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the pci config space, pwrite writes val
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
   st = st.after(word.after(st).index(0).store(UOp.const(val, dtypes.uint32)))
   fd, base = st.index(CFG_FD).load().cast(dtypes.int32), st.index(CFG_BASE).load().cast(dtypes.int64)
   st = UOp.cond(am_ok(st), lambda st: ccall(fn, fd, word.after(st).index(0), UOp.const(size, dtypes.uint64), base + off), st)
   return st, word.after(st).index(0).load()
 
-def WCFG(st:UOp, off:int, val:UOp|int, size:int) -> UOp: return RCFG(RCFG(st, off, size, libc.pwrite, val)[0], off, size)[0] # read back to flush
+def WCFG(st:UOp, off:UOp|int, val:UOp|int, size:UOp|int) -> UOp: # read back to flush
+  return RCFG(RCFG(st, off, size, libc.pwrite, val)[0], off, size)[0]
+
+@uopfunc
+def am_wcfg(st:UOp, off:UOp, val:UOp, size:UOp) -> UOp: return WCFG(st, off, val, size).sink()
 
 def RREG32(st:UOp, adev, reg:str, inst=0) -> tuple[UOp, UOp]:
   if (addr:=adev.regs[reg].addr[inst]) < len(adev.mmio): return am_load(st, am_mem(adev, "mmio"), addr * 4)
@@ -914,6 +922,8 @@ def am_mode1_reset(st:UOp, adev) -> UOp:
   for halt in [gfx_halt_engines, sdma_halt_engines]: st = st.after(halt(st, adev))
   st = am_sleep(st, 0.1)
   st = am_sleep(st.after(smu_mode1_reset(st, adev)), 0.5)
+  for off, val, size in getattr(adev.pci_dev, "cfg_setup", ()): # a usb gpu's bridges are new: they are set up again
+    st = st.after(am_wcfg(st, UOp.const(off, dtypes.int64), UOp.const(val, dtypes.uint32), UOp.const(size, dtypes.uint64)))
 
   # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port completion timeout
   msg = f"am {adev.devfmt}: gpu did not return from mode1 reset, reboot required"

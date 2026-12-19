@@ -45,6 +45,9 @@ def sdcc_runtime() -> pathlib.Path: # sdcc ships no --xstack library: build its 
     subprocess.check_output([*SDCC, "--opt-code-size", "-c", str(f), "-o", str(out / f"{f.stem}.rel")])
   for asm in ("crtxpush", "crtxpushr0", "crtxpop", "crtxpopr0"):
     subprocess.check_output(["sdas8051", "-plosgff", str(out / f"{asm}.rel"), str(src / f"mcs51/{asm}.asm")])
+  for n, a in (("spx", 0x40), ("bpx", 0x41), ("bp", 0x42)): # the external stack pointers in direct ram, linked in when something uses them
+    (out / f"{n}.asm").write_text(f"\t.module {n}\n\t.globl _{n}\n_{n} = {a:#x}\n")
+    subprocess.check_output(["sdas8051", "-plosgff", str(out / f"{n}.rel"), str(out / f"{n}.asm")])
   subprocess.check_output(["sdar", "-rc", str(out / "xstack.lib"), *map(str, out.glob("*.rel"))])
   return out
 
