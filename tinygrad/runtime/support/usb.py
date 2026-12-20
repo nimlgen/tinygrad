@@ -78,8 +78,8 @@ class USB3:
     return self._bulk_mv[:length]
 
 class CustomASM24Controller:
-  def __init__(self, usb:USB3):
-    self.usb, self.cfg_writes = usb, list[tuple[int, int, int, int]]()
+  def __init__(self, usb:USB3, device:str):
+    self.usb, self.device, self.cfg_writes = usb, device, list[tuple[int, int, int, int]]()
 
     # Custom firmware now boots with PCIe off. Power it on before probing the link.
     ltssm = self.xfer_read(None, 0xB450, 1)[0]
@@ -89,6 +89,7 @@ class CustomASM24Controller:
     self.bufs, self.code = TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xCE00, base=0x3200, wrap=False)
     self.data = BumpAllocator(0x1C00, base=0x4000, wrap=False) # static values of programs, up to the external stack at 0x5C00
     self.loaded, self.gen = dict[tuple[bytes, str, tuple[tuple[str, int], ...]], int](), 0 # programs in the code ram, dropped all at once
+    self.cells = dict[tuple[str, int], int]() # the addresses of the buffers of the link on devices, they stay
     # its link: its 8051's runs and its gpu's copies, a failed run is the gpu's error
     words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
     self.link = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
@@ -101,7 +102,17 @@ class CustomASM24Controller:
   def free_sysmem(self, view:MMIOInterface): self.bufs.free(view.addr)
   def cpu_view(self, addr:int, size:int) -> MMIOInterface: return RemoteMMIOInterface(self, None, addr, size)
 
+  def link_sym(self, sym:str) -> int: # a buffer of the link is at its address here, a cell holds its address on a device
+    from tinygrad.engine.realize import LinkCtx, resolve_extern
+    name, _, dev = sym.partition("__")
+    buf = resolve_extern(LinkCtx([]), UOp.extern((1,), dtypes.uint8, self.device, name))
+    if not dev: return buf.getaddr(self.device).val
+    if (cell:=self.cells.get((sym, val:=buf.getaddr(bytes.fromhex(dev).decode()).val))) is None:
+      self.xfer_write(None, cell:=self.cells.setdefault((sym, val), self.bufs.alloc(8)), struct.pack('<Q', val))
+    return cell
+
   def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int|None: # linked at the end of its code and data, then loaded
+    links += tuple((f"L_{s}", self.link_sym(s)) for s in sorted(set(re.findall(r"S _L_(\w+) Ref", lib.decode(errors="ignore")))))
     if (addr:=self.loaded.get(key:=(lib, name, links))) is not None: return addr # programs of the same code load once
     code, data = self.code.base + self.code.ptr, self.data.base + self.data.ptr
     syms = [f"-Wl-g_{n}={a:#x}" for n, a in links if f"S _{n} Ref".encode() in lib] # the linker refuses a symbol nobody uses
@@ -157,7 +168,7 @@ class CustomASM24Controller:
 
 @functools.cache
 def asm24(pcibus:str) -> CustomASM24Controller: # one handle per controller: its gpu and its 8051 share it
-  ctrl = CustomASM24Controller(USB3(next(d for d, n in asm24_list() if n == pcibus)))
+  ctrl = CustomASM24Controller(USB3(next(d for d, n in asm24_list() if n == pcibus)), f"CPU:{pcibus}")
   Compiled.link_bufs[to_name(f"CPU:{pcibus}", "usb_host")] = ctrl.link
   return ctrl
 
@@ -438,10 +449,10 @@ def asm24_submit(s:UOp, q:UOp) -> UOp|None: # a batch on the 8051 is its program
   inner = (call:=s.body.src[0]).replace(src=(graph_rewrite(call.body, pm_usb_bind, ctx=host_sides, walk=True, name="usb copies"), *call.src[1:]))
 
   # the program, its args are a request in cpu memory
-  call, link_patches = (line:=unwrap(lower_call(inner, pm_asm24))).without_after, line.src[1:] if line.op is Ops.AFTER else ()
+  call, link_patches = (line:=unwrap(lower_call(inner, pm_asm24, q.device))).without_after, line.src[1:] if line.op is Ops.AFTER else ()
   prg = to_program(call.body, Device.renderer_for(q.device, True))
   args = layout_args(get_call_kernel_args(call, prg, (q.device,)))
-  req = UOp.alloc((size:=max(o + w.dtype.itemsize for o, w in args),), dtypes.uint8, device=host_of(q.device), name="asm24_args")
+  req = UOp.alloc((size:=max((o + w.dtype.itemsize for o, w in args), default=1),), dtypes.uint8, device=host_of(q.device), name="asm24_args")
 
   # 0xF5 runs it on the 8051
   fxn, req = UOp(Ops.GETADDR, src=(prg,), arg=q.device), patch(req.after(*link_patches), args, bytes(size))

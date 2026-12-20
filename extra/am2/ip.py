@@ -40,13 +40,13 @@ def am_run(adev, fn, *args) -> int: # run a uopfunc of the gpu on the cpu it is 
 
 @uopfunc
 def am_poke(st:UOp, mem:UOp, i:UOp, keep:UOp, val:UOp) -> UOp: # a volatile write of val and the keep bits of the word, skipped once failed
-  mem, word = mem.replace(arg=dataclasses.replace(mem.arg, volatile=True)), UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+  word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
   word = UOp.cond(am_ok(st) & keep.ne(0), lambda w: w.index(0).store(mem.after(w).index(i).load()), word.after(word.index(0).store(0)))
   return UOp.cond(am_ok(st), lambda mem: mem.index(i).store((word.index(0).load() & keep) | val), mem.after(word)).sink()
 
 @uopfunc
 def am_peek(st:UOp, mem:UOp, i:UOp, out:UOp) -> UOp: # a volatile read, zero once the program failed
-  mem, out = mem.replace(arg=dataclasses.replace(mem.arg, volatile=True)), out.after(out.index(0).store(0))
+  out = out.after(out.index(0).store(0))
   return UOp.cond(am_ok(st), lambda mem: out.index(0).store(mem.index(i).load()), mem).sink()
 
 def am_word(off:int) -> UOp: return UOp.const(off // 4, dtypes.int32 if off < 1 << 33 else dtypes.int64) # a narrow index is a smaller call on the 8051
