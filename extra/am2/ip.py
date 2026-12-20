@@ -80,7 +80,7 @@ def am_cfg(st:UOp, fn, off:UOp, val:UOp, size:UOp, out:UOp) -> UOp: # out is the
 def RCFG(st:UOp, off:UOp|int, size:UOp|int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the pci config space, pwrite writes val
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
   args = (UOp.const(off, dtypes.int64), UOp.const(val, dtypes.uint32), UOp.const(size, dtypes.uint64))
-  st = st.after(am_cfg(st, fn, *args, word.index(0)))
+  st = st.after(am_cfg(st, fn, *args, word.index(0), name=f"am_{fn.__name__}")) # a name each: they share no program
   return st, word.after(st).index(0).load()
 
 def WCFG(st:UOp, off:UOp|int, val:UOp|int, size:UOp|int) -> UOp: # read back to flush
@@ -141,10 +141,10 @@ def am_wait(st:UOp, adev, i:UOp, mask:UOp, value:UOp, timeout_ms:UOp, err:UOp) -
     return st, word.after(st).index(0).load()
   return wait_cond(st, adev, poll, mask, value, timeout_ms, err).sink()
 
-def wait_reg(st:UOp, adev, reg:str, mask:int, value:int, inst=0, timeout_ms:int=10000, msg:str|None="") -> UOp:
+def wait_reg(st:UOp, adev, reg:str, mask:int, value:int, inst=0, timeout_ms:UOp|int=10000, msg:str|UOp|None="") -> UOp: # msg: or its error code
   poll = lambda st: RREG32(st, adev, reg, inst) # noqa: E731
   if (addr:=adev.regs[reg].addr[inst]) >= len(adev.mmio): return wait_cond(st, adev, poll, mask, value, timeout_ms, msg)
-  err = 0 if msg is None else am_error(adev, TimeoutError(f"{msg}. Timed out after {timeout_ms} ms"))
+  err = msg if isinstance(msg, UOp) else 0 if msg is None else am_error(adev, TimeoutError(f"{msg}. Timed out after {timeout_ms} ms"))
   return st.after(am_wait(st, adev, am_word(addr * 4), *(UOp.const(v, dtypes.uint32) for v in (mask, value, timeout_ms, err))))
 
 # python's access, for the sw side
@@ -351,14 +351,18 @@ def smu_aca_read_banks(adev, ue=True) -> list[list[int]]: # 16 registers of each
     banks.append([lo | (hi << 32) for lo, hi in zip(dwords[0::2], dwords[1::2])])
   return banks
 
+def smu_send_msg(st:UOp, adev, msg:int, param:UOp|int=0, timeout=10000, debug=False, suppress=False) -> UOp: # one program sends every message
+  err = 0 if suppress else am_error(adev, TimeoutError(f"SMU msg {msg:#x} timeout. Timed out after {timeout} ms"))
+  return smu_msg(st, adev, *(UOp.const(v, dtypes.uint32) for v in (msg, param, timeout, err)), debug=debug)
+
 @uopfunc
-def smu_send_msg(st:UOp, adev, msg:int, param:UOp|int=0, timeout=10000, debug=False, suppress=False) -> UOp:
+def smu_msg(st:UOp, adev, msg:UOp, param:UOp, timeout:UOp, err:UOp, debug=False) -> UOp:
   resp, arg, msg_reg = ("mmMP1_SMN_C2PMSG_54", "mmMP1_SMN_C2PMSG_53", "mmMP1_SMN_C2PMSG_75") if debug else \
                        ("mmMP1_SMN_C2PMSG_90", "mmMP1_SMN_C2PMSG_82", "mmMP1_SMN_C2PMSG_66")
   st = WREG32(st, adev, resp, 0)
   st = WREG32(st, adev, arg, param)
   st = WREG32(st, adev, msg_reg, msg)
-  return wait_reg(st, adev, resp, 0xffffffff, 1, timeout_ms=timeout, msg=None if suppress else f"SMU msg {msg:#x} timeout").sink()
+  return wait_reg(st, adev, resp, 0xffffffff, 1, timeout_ms=timeout, msg=err).sink()
 
 @uopfunc
 def smu_query(st:UOp, adev, msg:int, param:int=0) -> UOp: # RET is the answer of the smu
