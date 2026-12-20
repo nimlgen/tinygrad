@@ -386,16 +386,28 @@ Compiled.pm_lower += PatternMatcher([ # a program on the 8051 reaches the gpu wi
    UOp.native(f"tlp_r{ld.dtype.itemsize}", dtype=ld.dtype).call(tlp_addr(b, idx, ld.dtype)) if on_pcie(b) else None),
 ])
 
+def is_linked(b:UOp, node:str) -> bool: return b.op is Ops.EXTERN and b.arg.name is not None and b.device == node # a buffer of the link on the 8051
+
 def bare(a:UOp) -> UOp: # a view without its deps: the call keeps them
   a = a.without_after
   return a if a.op is Ops.EXTERN else a.replace(src=(bare(a.src[0]), *a.src[1:]))
 
-def link_args(ctx:str, call:UOp) -> UOp|None: # the 8051's buffers of the link, and their addresses, are symbols in a function: not its args
-  def linked(a:UOp) -> bool: return (b:=(a.src[0] if a.op is Ops.GETADDR else a).storage_base).op is Ops.EXTERN and b.arg.name and b.device == ctx
-  args = {i: bare(a) for i, a in enumerate(call.src[1:]) if linked(a.without_after)}
+def link_args(ctx:str, call:UOp) -> UOp|None: # a function has the 8051's buffers of the link, and their addresses, in its body: not in its args
+  args = {i: bare(a) for i, a in enumerate(call.src[1:]) if is_linked((a.src[0] if a.without_after.op is Ops.GETADDR else a).storage_base, ctx)}
   params = {u: args[u.arg.slot] for u in call.body.toposort() if u.op is Ops.PARAM and u.arg.slot in args}
   return call.replace(src=(call.body.substitute(params), *call.src[1:])) if params else None
-pm_link_args = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), link_args)])
+
+def symbol(code:str) -> UOp: return UOp.native(code, dtype=dtypes.uint64, fmt=True).call(inline=True) # an L_ symbol: the 8051's linker resolves it
+
+def link_addr(ctx:str, x:UOp) -> UOp|None: # the address of a buffer of the link on a device is in a cell
+  if not is_linked((view:=x.src[0].buffer_view)[0], ctx): return None
+  return symbol(f"(*(__xdata unsigned long long*)L_{view[0].arg.name}__{to_tuple(x.arg)[0].encode().hex()}+{view[1]}ull)")
+
+pm_link = PatternMatcher([ # top down: the calls first, then what is left of the buffers of the link is natives
+  (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), link_args),
+  (UPat(Ops.GETADDR, name="x"), link_addr),
+  (UPat(Ops.EXTERN, name="x"), lambda ctx, x: UOp(Ops.REFPARAM, src=(x.src[0], symbol(f"L_{x.arg.name}")), arg=x.arg) if is_linked(x, ctx) else None),
+])
 
 pm_usb_bind = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"), lambda ctx, s: usb_copy_rewriter(s, ctx))])
 
@@ -408,7 +420,7 @@ def asm24_submit(s:UOp, q:UOp) -> UOp|None: # a batch on the 8051 is its program
 
   # the program, its args are a request in cpu memory
   call, link_patches = (line:=unwrap(lower_call(inner))).without_after, line.src[1:] if line.op is Ops.AFTER else ()
-  call = graph_rewrite(call, PatternMatcher([]), ctx=q.device, bpm=pm_link_args, enter_calls=True, name="link args")
+  call = graph_rewrite(call, PatternMatcher([]), ctx=q.device, bpm=pm_link, enter_calls=True, name="link")
   prg = to_program(call.body, Device.renderer_for(q.device, True))
   args = layout_args(get_call_kernel_args(call, prg, (q.device,)))
   req = UOp.alloc((size:=max((o + w.dtype.itemsize for o, w in args), default=1),), dtypes.uint8, device=host_of(q.device), name="asm24_args")

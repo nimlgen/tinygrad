@@ -3,7 +3,7 @@ import math
 from collections import defaultdict, Counter
 from tinygrad.renderer import tc, Renderer
 from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, NativeInfo, range_str, axis_letters, promo_dtype
-from tinygrad.helpers import strip_parens, getenv, prod, dedup, to_tuple, Target, IMAGE, FLOAT16, is_image_shape
+from tinygrad.helpers import strip_parens, getenv, prod, dedup, Target, IMAGE, FLOAT16, is_image_shape
 from tinygrad.dtype import dtypes, DType, AddrSpace, truncate, to_storage_scalar
 
 base_rewrite = PatternMatcher([
@@ -257,7 +257,7 @@ class CStyleLanguage(Renderer):
 
       if u.op in {Ops.ENDIF, Ops.END, Ops.BACKEDGE}: depth -= 1
       if (u.op is not Ops.CAST or u.max_numel() == 1) and ((u.op is Ops.CAST and u.src[0].op is Ops.CONST) or \
-        u.op in {Ops.INDEX, Ops.SHRINK, Ops.REFPARAM, Ops.EXTERN, Ops.GETADDR} or \
+        u.op in {Ops.INDEX, Ops.SHRINK, Ops.REFPARAM} or \
         (u.op is Ops.CALL and u.body.op is Ops.NATIVE and u.body.arg.fmt and u.arg.inline) or \
         (u.op is Ops.LOAD and u.src[0].addrspace == AddrSpace.REG and child_count[u] == 1) or \
         (u.op in {Ops.CAST, Ops.BITCAST} and u.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL)) or \
@@ -344,19 +344,10 @@ class SDCCRenderer(CStyleLanguage): # C for the 8051: int is 16 bits, data is xd
     # a table lives in xdata: a local would be on the external stack, and nothing runs the initializers of a loaded program
     (UPat(Ops.BINARY, name="x"), lambda ctx,x: f"static unsigned char {ctx[x]}[{len(x.arg)}]; for (int i = 0; i < {len(x.arg)}; i++) "
      f'{ctx[x]}[i] = "' + "".join(f"\\x{b:02x}" for b in x.arg) + '"[i];'),
-    (UPat((Ops.EXTERN, Ops.GETADDR), name="x"), lambda ctx,x: ctx.link(x)[1]),
     # a range of a bool runs at most once: an if is a third of the loop's code
     (UPat(Ops.RANGE, src=(UPat(dtype=dtypes.bool).cast(name="c").or_after(),), name="x"),
      lambda ctx,x,c: f"if ({ctx[c.src[0]]}) {{ {ctx.render_dtype(x.dtype)} {ctx[x]} = 0;"),
   ]) + base_rewrite
-  def link(self, x:UOp) -> tuple[str, str]: # the node links a buffer of the link as L_<name>, and a cell with its address on a device
-    if x.op is Ops.EXTERN: return f"extern __xdata unsigned char L_{x.arg.name}[];", f"(({self.param_type(x)})L_{x.arg.name})"
-    base, off = x.src[0].buffer_view
-    sym = f"L_{base.arg.name}__{to_tuple(x.arg)[0].encode().hex()}"
-    return f"extern __xdata unsigned long long {sym};", f"({sym}+{off}ull)"
-  def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    links = dedup(self.link(u)[0] for u in uops if u.op in (Ops.EXTERN, Ops.GETADDR))
-    return super().render_kernel(function_name, kernel, bufs, uops, links + (prefix or []))
   def _render_dtype(self, *args, **kwargs): return "__xdata " * (t:=super()._render_dtype(*args, **kwargs)).endswith("*") + t # pointers are xdata's
   def render_def(self, u:UOp, name:str, val:str) -> str: # a wide value lives in xdata, a byte in a register
     return f"static {self.render_type(u)} {name}; {name} = {val}" if u.dtype.itemsize > 2 else super().render_def(u, name, val)

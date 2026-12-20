@@ -1,6 +1,6 @@
-import subprocess, tempfile, pathlib
+import subprocess, tempfile, pathlib, re
 from tinygrad.renderer import Compiler, CompileError
-from tinygrad.helpers import getenv, capstone_flatdump, cpu_objdump
+from tinygrad.helpers import getenv, capstone_flatdump, cpu_objdump, dedup
 from tinygrad.runtime.autogen import tcc
 
 class ClangCompiler(Compiler):
@@ -42,7 +42,8 @@ class SDCCCompiler(Compiler): # 8051: a relocatable object, the node links it wh
   def __init__(self): super().__init__("compile_sdcc")
   def compile(self, src:str) -> bytes:
     with tempfile.TemporaryDirectory() as d:
-      pathlib.Path(d, "p.c").write_text(src)
+      links = "".join(f"extern __xdata unsigned char {sym}[];\n" for sym in dedup(re.findall(r"\bL_\w+", src))) # what the node links
+      pathlib.Path(d, "p.c").write_text(links + src)
       subprocess.check_output([*SDCC, "--std-c11", "--opt-code-size", "-c", "p.c", "-o", "p.rel"], cwd=d, stderr=subprocess.STDOUT)
       return pathlib.Path(d, "p.rel").read_bytes()
 
