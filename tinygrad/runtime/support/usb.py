@@ -245,7 +245,7 @@ class ASM24Node: # the controller's 8051 runs the programs we link and load into
 # 1. placeholders
 
 HALF, CHUNK, SLOT, STREAM = 0x40000, 0x40000 - 512, 0x4000, 1 << 20 # sram half, payload, slot, stream
-SCRATCH, CLOCK = 0x5DE0, 0x5DF8 # in the 8051's xdata below a program's args at 0x5E00: tlp address, data, read at +0, +8, +16; its ms clock
+SCRATCH, CLOCK = 0x5DE0, 0x5DF8 # the args of the firmware's calls, below a program's args at 0x5E00: tlp address, data, fmt; the ms clock
 HOST_SIZE = 64 + 2 * HALF # link, staging
 
 def usb_host(dev:str) -> UOp: return UOp.extern((HOST_SIZE,), dtypes.uint8, host_of(), to_name(dev, "usb_host"))
@@ -448,42 +448,20 @@ def asm24_xdata() -> UOp: # all of an 8051's xdata from address 0: registers and
   p = UOp.param(0, dtypes.uint8, 0x10000, volatile=True)
   return UOp(Ops.REFPARAM, src=(p.src[0], UOp.const(0, dtypes.uint64)), arg=p.arg)
 
-def tlp_request(x:UOp, addr:UOp, k:int, fmt:UOp) -> UOp: # addr and dword k of the scratch data into the engine, then go: big endian
-  x = x.after(x.bitcast(dtypes.uint64).index(SCRATCH // 8).store(addr))
-  for off, v in [(0xB210, fmt.cast(dtypes.uint8)), (0xB217, (fmt >> 8).cast(dtypes.uint8))]: x = x.after(x.index(off).store(v))
-  # a byte at a time: one byte is live, sdcc keeps the 8051's little stack for the callers
-  for off, src in [(0xB218 + i, SCRATCH + (i ^ 3)) for i in range(8)] + [(0xB220 + i, SCRATCH + 8 + 4 * k + (i ^ 3)) for i in range(4)]:
-    x = x.after(x.index(off).store(x.index(src).load()))
-  for off, go in [(0xB296, 7), (0xB254, 0x0F)]: x = x.after(sent:=x.index(off).store(UOp.const(go, dtypes.uint8)))
-  return sent
+def fw_call(addr:int, *done:UOp) -> UOp: return UOp.native(None).call(UOp.const(addr, dtypes.uint16).after(*done)) # the firmware's
 
-def tlp_wait(x:UOp, sent:UOp, limit:int) -> UOp: # poll until the engine is done or failed, at most limit times
-  tries = UOp.placeholder((1,), dtypes.uint16, addrspace=AddrSpace.REG)
-  status = x.after(loop:=UOp.loop(next(UOp.unique_num), tries.after(sent).index(0).store(0))).index(0xB296).load()
-  polled = tries.after(status).index(0).store(tries.after(status).index(0).load() + 1)
-  return polled.backedge(loop, (status & 3).eq(0) & tries.after(polled).index(0).load().ne(limit))
+def fw_tlp(addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: # n of val's 2 dwords at addr, fmt is the tlp type and its byte enables above
+  x = asm24_xdata()
+  args = [x.bitcast(dtypes.uint64).index(SCRATCH // 8 + i).store(v) for i, v in enumerate((addr, val))]
+  args += [x.bitcast(dtypes.uint16).index(SCRATCH // 2 + 8).store(fmt), x.index(SCRATCH + 18).store(n.cast(dtypes.uint8))]
+  return x.after(fw_call(0x16, *args))
 
 @uopfunc
-def tlp_send(addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: # n of val's 2 dwords, fmt is the tlp type and its byte enables above
-  sent = (x:=asm24_xdata()).bitcast(dtypes.uint64).index(SCRATCH // 8 + 1).store(val)
-  for k in range(2): # unrolled, scratch offsets stay constants: sdcc drops the high byte of a runtime offset from address 0
-    x = x.after(sent, once:=UOp.range((n > k).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int))
-    sent = tlp_wait(x, tlp_request(x, addr + 4 * k, k, fmt), 0xFF).end(once) # the engine takes the next request once this one is out
-  return sent.sink()
+def tlp_send(addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: return fw_tlp(addr, val, n, fmt).sink()
 
 @uopfunc
-def tlp_read(addr:UOp, n:UOp, out:UOp, fmt:UOp, val:UOp) -> UOp: # n dwords of a request with a completion, all ones on an error
-  read = x = asm24_xdata()
-  x = x.after(x.bitcast(dtypes.uint64).index(SCRATCH // 8 + 1).store(val))
-  for k in range(2):
-    once = UOp.range((n > k).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-    done = x.after(tlp_wait(x, tlp_request(x.after(read, once), addr + 4 * k, 0, fmt), 0xFFFF)) # one that never completes failed
-    failed = (done.index(0xB296).load() & 3).ne(2)
-    for i in range(4):
-      byte = failed.where(0xFF, done.index(0xB220 + i).load())
-      done = done.after(word:=done.index(SCRATCH + 16 + 4 * k + (i ^ 3)).store(byte))
-    read = word.end(once)
-  return out.index(0).store(x.after(read).bitcast(dtypes.uint64).index(SCRATCH // 8 + 2).load()).sink()
+def tlp_read(addr:UOp, n:UOp, out:UOp, fmt:UOp, val:UOp) -> UOp: # the completions come back over val, all ones on an error
+  return out.index(0).store(fw_tlp(addr, val, n, fmt).bitcast(dtypes.uint64).index(SCRATCH // 8 + 1).load()).sink()
 
 @uopfunc
 def tlp_copy(addr:UOp, src:UOp, off:UOp, n:UOp) -> UOp: # dword by dword, from a buffer at byte off or a value
@@ -492,13 +470,8 @@ def tlp_copy(addr:UOp, src:UOp, off:UOp, n:UOp) -> UOp: # dword by dword, from a
   return tlp_send(addr + (i * 4).cast(dtypes.uint64), word, UOp.const(1, dtypes.int), UOp.const(0x0F60, dtypes.uint16)).end(i).sink()
 
 @uopfunc
-def asm24_ms(ms:UOp) -> UOp: # get_time_ms: timer 0 runs a ms at a time, the clock counts it when it is polled
-  expired = UOp.range(((xdata:=asm24_xdata()).index(0xCC11).load() & 3).ne(1).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-  clock, timer = xdata.bitcast(dtypes.uint64), xdata.after(expired)
-  for off, v in ((0xCC11, 4), (0xCC11, 2), (0xCC10, (timer.index(0xCC10).load() & 0xF8) | 4), (0xCC12, 0), (0xCC13, 2), (0xCC11, 1)):
-    timer = timer.after(timer.index(off).store(UOp.const(v, dtypes.uint8) if isinstance(v, int) else v))
-  ticked = clock.after(timer).index(CLOCK // 8).store(clock.after(timer).index(CLOCK // 8).load() + 1).end(expired)
-  return ms.index(0).store(clock.after(ticked).index(CLOCK // 8).load()).sink()
+def asm24_ms(ms:UOp) -> UOp: # get_time_ms: the firmware counts a ms when it is polled
+  return ms.index(0).store(asm24_xdata().after(fw_call(0x19)).bitcast(dtypes.uint32).index(CLOCK // 4).load().cast(dtypes.uint64)).sink()
 
 @uopfunc
 def asm24_usleep(us:UOp) -> UOp: # a ms at a time, rounded up
