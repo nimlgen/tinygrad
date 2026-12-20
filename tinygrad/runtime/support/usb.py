@@ -387,7 +387,7 @@ def tlp_copy(addr:UOp, src:UOp, off:UOp, n:UOp) -> UOp: # dword by dword, from a
 
 @uopfunc
 def asm24_ms(ms:UOp) -> UOp: # get_time_ms: the firmware counts a ms when it is polled
-  return ms.index(0).store(asm24_xdata().after(fw_call(0x19)).bitcast(dtypes.uint32).index(CLOCK // 4).load().cast(dtypes.uint64)).sink()
+  return ms.index(0).store(asm24_xdata().after(fw_call(0x19)).bitcast(dtypes.uint32).index(CLOCK // 4).load()).sink()
 
 @uopfunc
 def asm24_usleep(us:UOp) -> UOp: return fw_call(0x1F, asm24_xdata().bitcast(dtypes.uint32).index(SCRATCH // 4).store(us.cast(dtypes.uint32))).sink()

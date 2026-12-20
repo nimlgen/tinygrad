@@ -1,5 +1,5 @@
 from typing import Literal, Callable
-import math
+import math, itertools
 from collections import defaultdict, Counter
 from tinygrad.renderer import tc, Renderer
 from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, NativeInfo, range_str, axis_letters, promo_dtype
@@ -13,6 +13,8 @@ base_rewrite = PatternMatcher([
 
   # range/loop/if/endif
   (UPat(Ops.RANGE, dtypes.void), lambda ctx: "for (;;) {"),
+  (UPat(Ops.RANGE, src=(UPat.any(c:=UPat(dtype=dtypes.bool).cast(name="c"), c.f(Ops.AFTER, allow_any_len=True)),), name="x"), # runs at most once
+   lambda ctx,x,c: f"if ({ctx[c.src[0]]}) {{ {ctx.render_dtype(x.dtype)} {ctx[x]} = 0;"),
   (UPat(Ops.RANGE, name="x"),
    lambda ctx,x: f"for ({ctx.render_dtype(x.dtype)} {ctx[x]} = 0; {ctx[x]} < {ctx[x.src[0]]}; {ctx[x]}++) {{"),
   (UPat(Ops.BACKEDGE, src=(UPat(), UPat(Ops.RANGE), UPat(name="c", dtype=dtypes.bool))), lambda ctx,c: f"  if (!({ctx[c]})) {{ break; }}\n}}"),
@@ -345,7 +347,34 @@ class SDCCRenderer(CStyleLanguage): # C for the 8051: int is 16 bits, data is xd
     (UPat(Ops.REFPARAM, src=(UPat(), UPat(Ops.LOAD, name="v")), name="x"), lambda ctx,x,v: f"(({ctx.param_type(x)})*(unsigned int*)&{ctx[v]})"),
     # a table lives in xdata: a local would be on the external stack, and nothing runs the initializers of a loaded program
     (UPat(Ops.BINARY, name="x"), lambda ctx,x: f"static unsigned char {ctx[x]}[{len(x.arg)}]; for (int i = 0; i < {len(x.arg)}; i++) "
-     f'{ctx[x]}[i] = "' + "".join(f"\\x{b:02x}" for b in x.arg) + '"[i];')]) + base_rewrite
+     f'{ctx[x]}[i] = "' + "".join(f"\\x{b:02x}" for b in x.arg) + '"[i];'),
+    (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="body"),), allow_any_len=True, name="x"), lambda ctx,x,body: ctx.render_call(x, body)),
+  ]) + base_rewrite
+  def render_call(self, x:UOp, body:UOp) -> str: # a call keeps its args: type, value, and if it is a constant
+    fn, srcs = body.src[0].arg.function_name, [(p, x.src[p.arg.slot+1]) for p in body.arg.params]
+    args = [(self.param_type(p), self[a], (a.src[0] if a.op is Ops.CAST else a).op is Ops.CONST) for p, a in srcs]
+    self.calls[line:=f"{fn}({', '.join(v for _, v, _ in args)});"] = (fn, args)
+    return line
+  def _render(self, uops:list[UOp]):
+    # calls in a row to one function that differ only in constants are a loop over a table of them in code memory
+    self.calls: dict[str, tuple[str, list[tuple[str, str, bool]]]] = {}
+    name, kernel, bufs = super()._render(uops)
+    def key(i:int, line:str): # the function and the args that are not constants
+      if (call:=self.calls.get(line.strip())) is None: return i
+      return (line[:len(line) - len(line.lstrip())], call[0], tuple(t if const else v for t, v, const in call[1]))
+    out: list[str] = []
+    for _, grp in itertools.groupby(enumerate(kernel), key=lambda il: key(*il)):
+      lines = [line for _, line in grp]
+      rows = [self.calls[line.strip()][1] for line in lines] if len(lines) >= 3 else []
+      if not (cols:=[j for j in range(len(rows[0])) if len({r[j][1] for r in rows}) > 1]) if rows else True:
+        out += lines
+        continue
+      fn, ind, t = self.calls[lines[0].strip()][0], lines[0][:len(lines[0]) - len(lines[0].lstrip())], f"tbl{len(out)}"
+      table = ", ".join("{" + ", ".join(r[j][1] for j in cols) + "}" for r in rows)
+      args = ", ".join(f"{t}[i].a{j}" if j in cols else v for j, (_, v, _) in enumerate(rows[0]))
+      out.append(f"{ind}{{ static __code const struct {{ {''.join(f'{rows[0][j][0]} a{j}; ' for j in cols)}}} {t}[] = {{{table}}};\n"
+                 f"{ind}  for (unsigned int i = 0; i < {len(rows)}; i++) {fn}({args}); }}")
+    return name, out, bufs
   def render_def(self, u:UOp, name:str, val:str) -> str: # a wide value lives in xdata, a byte in a register
     return f"static {self.render_type(u)} {name}; {name} = {val}" if u.dtype.itemsize > 2 else super().render_def(u, name, val)
   def render_buffer(self, x:UOp): return f"static {super().render_buffer(x)}"
