@@ -100,13 +100,14 @@ def am_init_sw(pci_dev:PCIDevice) -> SimpleNamespace:
   adev.soc = import_soc(adev.gc_ver)
 
   # Links of the programs: am_state, vram and mmio
-  state = Compiled.link_bufs[to_name(adev.device, "am_state")] = Buffer(adev.host, 8 * 8, options=BufferSpec(nolru=True), preallocate=True)
+  state = Compiled.link_bufs[to_name(adev.device, "am_state")] = Buffer(adev.host, 10 * 4, options=BufferSpec(nolru=True), preallocate=True)
   for name in ("vram", "mmio"):
     Compiled.link_bufs[to_name(adev.device, f"am_{name}")] = Buffer(adev.host, getattr(adev, name).nbytes,
                                                                      options=BufferSpec(external_ptr=getattr(adev, name).addr, nolru=True))
   cfg_fd, cfg_base = pci_dev.region()
-  adev.state = state.host.view(fmt='q')
-  for word in range(8): adev.state[word] = {RESET: getenv("AM_RESET", 0) == 1, CFG_FD: cfg_fd.fd, CFG_BASE: cfg_base}.get(word, 0)
+  adev.state = state.host.view(fmt='I')
+  for word in range(10): adev.state[word] = word == RESET and getenv("AM_RESET", 0) == 1
+  state.host.view(CFG_FD * 4, 4, fmt='i')[0], state.host.view(CFG_BASE * 4, 8, fmt='q')[0] = cfg_fd.fd, cfg_base
 
   # Memory manager, then the sw of the ip blocks
   adev.mm = MemoryManager(adev, adev.vram_size - adev.reserved_vram_size, boot_size=(3 << 20), pt_t=gmc_pt, va_shifts=[12, 21, 30, 39], va_bits=48,

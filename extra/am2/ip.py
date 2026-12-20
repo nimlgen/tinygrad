@@ -18,15 +18,15 @@ AM_DEBUG, VERSION = getenv("AM_DEBUG", 0), 0xA000000D
 
 # **** state
 
-# the words of am_state: every access of a program is after it, python and the programs share them
-ERR, RET, TMR, PARTIAL, FAULT, RESET, CFG_FD, CFG_BASE = range(8)
+# the u32 words of am_state, CFG_BASE is u64: every access of a program is after it, python and the programs share them
+ERR, RET, TMR, PARTIAL, FAULT, RESET, CFG_FD, CFG_BASE = 0, 1, 2, 3, 4, 5, 6, 8
 
-def am_state(adev) -> UOp: return UOp.extern((8,), dtypes.uint64, adev.host, to_name(adev.device, "am_state"))
+def am_state(adev) -> UOp: return UOp.extern((10,), dtypes.uint32, adev.host, to_name(adev.device, "am_state"))
 def am_mem(adev, name:str) -> UOp: # the gpu's memory: volatile, a host that is not the cpu reaches it over pcie
   mem = UOp.extern((getattr(adev, name).nbytes,), dtypes.uint8, adev.host, to_name(adev.device, f"am_{name}"))
   return mem.replace(arg=dataclasses.replace(mem.arg, volatile=True))
 def am_ok(st:UOp) -> UOp: return st.index(ERR).load().eq(0)
-def am_set(st:UOp, word:int, val:UOp|int) -> UOp: return st.after(st.index(word).store(UOp.const(val, dtypes.uint64)))
+def am_set(st:UOp, word:int, val:UOp|int) -> UOp: return st.after(st.index(word).store(UOp.const(val, dtypes.uint32)))
 
 def am_run(adev, fn, *args) -> int: # run a uopfunc of the gpu on the cpu it is on: raise its first error, or give its RET
   call = UOp.sink(fn(am_state(adev), adev, *args), arg=KernelInfo(f"am_{fn.__name__}", optimized=True)).call()
@@ -39,9 +39,10 @@ def am_run(adev, fn, *args) -> int: # run a uopfunc of the gpu on the cpu it is 
 # **** access
 
 @uopfunc
-def am_poke(st:UOp, mem:UOp, i:UOp, val:UOp) -> UOp: # a volatile write, skipped once the program failed
-  mem = mem.replace(arg=dataclasses.replace(mem.arg, volatile=True))
-  return UOp.cond(am_ok(st), lambda mem: mem.index(i).store(val), mem).sink()
+def am_poke(st:UOp, mem:UOp, i:UOp, keep:UOp, val:UOp) -> UOp: # a volatile write of val and the keep bits of the word, skipped once failed
+  mem, word = mem.replace(arg=dataclasses.replace(mem.arg, volatile=True)), UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+  word = UOp.cond(am_ok(st) & keep.ne(0), lambda w: w.index(0).store(mem.after(w).index(i).load()), word.after(word.index(0).store(0)))
+  return UOp.cond(am_ok(st), lambda mem: mem.index(i).store((word.index(0).load() & keep) | val), mem.after(word)).sink()
 
 @uopfunc
 def am_peek(st:UOp, mem:UOp, i:UOp, out:UOp) -> UOp: # a volatile read, zero once the program failed
@@ -55,8 +56,8 @@ def am_load(st:UOp, mem:UOp, off:UOp|int) -> tuple[UOp, UOp]: # a word at a byte
   st = st.after(am_peek(st, mem.bitcast(dtypes.uint32), am_word(off), word.index(0)))
   return st, word.after(st).index(0).load()
 
-def am_store(st:UOp, mem:UOp, off:UOp|int, val:UOp|int) -> UOp:
-  return st.after(am_poke(st, mem.bitcast(dtypes.uint32), am_word(off), UOp.const(val, dtypes.uint32)))
+def am_store(st:UOp, mem:UOp, off:UOp|int, val:UOp|int, keep:int=0) -> UOp: # keep: the bits of the word it keeps, read first
+  return st.after(am_poke(st, mem.bitcast(dtypes.uint32), am_word(off), UOp.const(keep, dtypes.uint32), UOp.const(val, dtypes.uint32)))
 
 def am_memcpy(st:UOp, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows: words of data the program fills in
   # the bytes up to the last one that is not zero, then zeros: a command is mostly zeros
@@ -70,11 +71,16 @@ def am_memcpy(st:UOp, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows:
 
 def am_sleep(st:UOp, s:float) -> UOp: return UOp.cond(am_ok(st), lambda st: ccall(libc.usleep, UOp.const(int(s * 1e6), dtypes.uint32).after(st)), st)
 
+@uopfunc
+def am_cfg(st:UOp, fn, off:UOp, val:UOp, size:UOp, out:UOp) -> UOp: # out is the word of the pci config space, pwrite writes val
+  st = st.after(out.after(st).index(0).store(val))
+  fd, base = st.index(CFG_FD).load().cast(dtypes.int32), st.bitcast(dtypes.int64).index(CFG_BASE // 2).load()
+  return UOp.cond(am_ok(st), lambda st: ccall(fn, fd, out.after(st).index(0), size, base + off), st).sink()
+
 def RCFG(st:UOp, off:UOp|int, size:UOp|int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the pci config space, pwrite writes val
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
-  st = st.after(word.after(st).index(0).store(UOp.const(val, dtypes.uint32)))
-  fd, base = st.index(CFG_FD).load().cast(dtypes.int32), st.index(CFG_BASE).load().cast(dtypes.int64)
-  st = UOp.cond(am_ok(st), lambda st: ccall(fn, fd, word.after(st).index(0), UOp.const(size, dtypes.uint64), base + off), st)
+  args = (UOp.const(off, dtypes.int64), UOp.const(val, dtypes.uint32), UOp.const(size, dtypes.uint64))
+  st = st.after(am_cfg(st, fn, *args, word.index(0)))
   return st, word.after(st).index(0).load()
 
 def WCFG(st:UOp, off:UOp|int, val:UOp|int, size:UOp|int) -> UOp: # read back to flush
@@ -87,12 +93,13 @@ def RREG32(st:UOp, adev, reg:str, inst=0) -> tuple[UOp, UOp]:
   if (addr:=adev.regs[reg].addr[inst]) < len(adev.mmio): return am_load(st, am_mem(adev, "mmio"), addr * 4)
   return RREG32(WREG32(st, adev, "regBIF_BX_PF0_RSMU_INDEX", addr * 4), adev, "regBIF_BX_PF0_RSMU_DATA")
 
-def WREG32(st:UOp, adev, reg:str, val:UOp|int=0, inst=0, **fields) -> UOp:
+def WREG32(st:UOp, adev, reg:str, val:UOp|int=0, inst=0, keep:int=0, **fields) -> UOp:
   val, addr = val | adev.regs[reg].encode(**fields), adev.regs[reg].addr[inst]
-  if addr < len(adev.mmio): return am_store(st, am_mem(adev, "mmio"), addr * 4, val)
+  if addr < len(adev.mmio): return am_store(st, am_mem(adev, "mmio"), addr * 4, val, keep)
   return WREG32(WREG32(st, adev, "regBIF_BX_PF0_RSMU_INDEX", addr * 4), adev, "regBIF_BX_PF0_RSMU_DATA", val)
 
 def WREG32_FIELD(st:UOp, adev, reg:str, inst=0, **fields) -> UOp:
+  if adev.regs[reg].addr[inst] < len(adev.mmio): return WREG32(st, adev, reg, 0, inst, ~adev.regs[reg].fields_mask(*fields) & 0xffffffff, **fields)
   st, val = RREG32(st, adev, reg, inst)
   return WREG32(st, adev, reg, val & (~adev.regs[reg].fields_mask(*fields) & 0xffffffff), inst, **fields)
 
@@ -106,21 +113,39 @@ def WREG32_PCIE_EXT(st:UOp, adev, addr:int, val:int, aid:int=0) -> UOp:
   st = WREG32(st, adev, "regBIF_BX0_PCIE_DATA2", val)
   return WREG32(st, adev, "regBIF_BX0_PCIE_INDEX2_HI", 0) if hi32(addr) > 0 else st
 
-def am_fail(st:UOp, adev, cond:UOp, error:Exception) -> UOp: # the first failure of a program is what python raises
+def am_error(adev, error:Exception) -> int: # the code of an error: the first failure of a program is what python raises
   adev.errors.setdefault(repr(error), error)
-  return UOp.cond(cond & am_ok(st), lambda st: st.index(ERR).store(list(adev.errors).index(repr(error)) + 1), st)
+  return list(adev.errors).index(repr(error)) + 1
 
-def wait_cond(st:UOp, adev, cb, mask:int|None=None, value:UOp|int|bool=True, timeout_ms:int=10000, msg:str|None="") -> UOp: # None: may time out
+def am_fail(st:UOp, adev, cond:UOp, error:Exception|UOp) -> UOp: # error: or its code, 0 for none
+  code = error if isinstance(error, UOp) else UOp.const(am_error(adev, error), dtypes.uint32)
+  return UOp.cond(cond & am_ok(st), lambda st: st.index(ERR).store(code), st)
+
+def wait_cond(st:UOp, adev, cb, mask:UOp|int|None=None, value:UOp|int|bool=True, timeout_ms:UOp|int=10000, msg:str|UOp|None="") -> UOp:
+  # msg None: it may time out, a UOp is the code of its error
   start, miss = get_time_ms(st), UOp.placeholder((1,), dtypes.bool, addrspace=AddrSpace.REG)
   loop = UOp.loop(next(UOp.unique_num), st, start)
   polled, val = cb(st.after(loop))
   polled = miss.after(polled).index(0).store((val if mask is None else val & mask) != value)
   alive = am_ok(st.after(polled)) & (get_time_ms(polled) - start < timeout_ms)
   st = st.after(polled.backedge(loop, miss.after(polled).index(0).load() & alive))
-  return st if msg is None else am_fail(st, adev, miss.after(st).index(0).load(), TimeoutError(f"{msg}. Timed out after {timeout_ms} ms"))
+  if msg is None: return st
+  error = msg if isinstance(msg, UOp) else TimeoutError(f"{msg}. Timed out after {timeout_ms} ms")
+  return am_fail(st, adev, miss.after(st).index(0).load(), error)
+
+@uopfunc
+def am_wait(st:UOp, adev, i:UOp, mask:UOp, value:UOp, timeout_ms:UOp, err:UOp) -> UOp: # one program polls every register of mmio
+  def poll(st:UOp) -> tuple[UOp, UOp]:
+    word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+    st = st.after(am_peek(st, am_mem(adev, "mmio").bitcast(dtypes.uint32), i, word.index(0)))
+    return st, word.after(st).index(0).load()
+  return wait_cond(st, adev, poll, mask, value, timeout_ms, err).sink()
 
 def wait_reg(st:UOp, adev, reg:str, mask:int, value:int, inst=0, timeout_ms:int=10000, msg:str|None="") -> UOp:
-  return wait_cond(st, adev, lambda st: RREG32(st, adev, reg, inst), mask, value, timeout_ms, msg)
+  poll = lambda st: RREG32(st, adev, reg, inst) # noqa: E731
+  if (addr:=adev.regs[reg].addr[inst]) >= len(adev.mmio): return wait_cond(st, adev, poll, mask, value, timeout_ms, msg)
+  err = 0 if msg is None else am_error(adev, TimeoutError(f"{msg}. Timed out after {timeout_ms} ms"))
+  return st.after(am_wait(st, adev, am_word(addr * 4), *(UOp.const(v, dtypes.uint32) for v in (mask, value, timeout_ms, err))))
 
 # python's access, for the sw side
 
@@ -820,12 +845,18 @@ def psp_sos_alive(st:UOp, adev) -> tuple[UOp, UOp]:
   return st, sos.ne(0)
 
 def psp_ring_submit(st:UOp, adev, cmd:am.struct_psp_gfx_cmd_resp, rows=()) -> UOp: # rows: words of cmd the program fills in
-  # The command, and its frame in the ring at the wptr
+  status = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+  st = am_memcpy(st, am_mem(adev, "vram"), adev.psp_cmd_paddr, bytes(cmd), rows)
+  st = st.after(psp_ring_kick(st, adev, status.index(0)))
+  return am_fail(st, adev, status.after(st).index(0).load().ne(0), RuntimeError(f"PSP command failed {cmd.cmd_id}"))
+
+@uopfunc
+def psp_ring_kick(st:UOp, adev, status:UOp) -> UOp: # one program for every command: status is its answer
+  # The frame of the command in the ring at the wptr
   st, prev_wptr = RREG32(st, adev, f"{adev.psp_reg}_67")
   cmd_mc, fence_mc = adev.mc_base + adev.psp_cmd_paddr, adev.mc_base + adev.psp_fence_paddr
   frame = am.struct_psp_gfx_rb_frame(fence_value=0, cmd_buf_addr_lo=lo32(cmd_mc), cmd_buf_addr_hi=hi32(cmd_mc),
                                      fence_addr_lo=lo32(fence_mc), fence_addr_hi=hi32(fence_mc))
-  st = am_memcpy(st, am_mem(adev, "vram"), adev.psp_cmd_paddr, bytes(cmd), rows)
   st = am_memcpy(st, am_mem(adev, "vram"), adev.psp_ring_paddr + prev_wptr.cast(dtypes.int64) * 4, bytes(frame),
                  [(am.struct_psp_gfx_rb_frame.fence_value.offset, prev_wptr + 1)])
 
@@ -833,8 +864,7 @@ def psp_ring_submit(st:UOp, adev, cmd:am.struct_psp_gfx_cmd_resp, rows=()) -> UO
   st = WREG32(st, adev, f"{adev.psp_reg}_67", prev_wptr + ctypes.sizeof(am.struct_psp_gfx_rb_frame) // 4)
   st = wait_cond(st, adev, lambda st: am_load(st, am_mem(adev, "vram"), adev.psp_fence_paddr), value=prev_wptr + 1, msg="sOS ring not responding")
   resp = adev.psp_cmd_paddr + am.struct_psp_gfx_cmd_resp.resp.offset
-  st, status = am_load(st, am_mem(adev, "vram"), resp + am.struct_psp_gfx_resp.status.offset)
-  return am_fail(st, adev, status.ne(0), RuntimeError(f"PSP command failed {cmd.cmd_id}"))
+  return st.after(am_peek(st, am_mem(adev, "vram").bitcast(dtypes.uint32), am_word(resp + am.struct_psp_gfx_resp.status.offset), status)).sink()
 
 @uopfunc
 def psp_start(st:UOp, adev) -> UOp: # the sos, unless it runs, and its ring
@@ -917,7 +947,7 @@ def psp_setup_tmr(st:UOp, adev) -> UOp:
   cmd.cmd.cmd_setup_tmr.system_phy_addr_hi, cmd.cmd.cmd_setup_tmr.system_phy_addr_lo = data64(tmr_xgmi)
   cmd.cmd.cmd_setup_tmr.bitfield.virt_phy_addr = 1
   buf_size = am.struct_psp_gfx_cmd_resp.cmd.offset + am.struct_psp_gfx_cmd_setup_tmr.buf_size.offset
-  return psp_ring_submit(st, adev, cmd, [(buf_size, st.index(TMR).load().cast(dtypes.uint32))] if adev.psp_tmr_paddr else []).sink()
+  return psp_ring_submit(st, adev, cmd, [(buf_size, st.index(TMR).load())] if adev.psp_tmr_paddr else []).sink()
 
 @uopfunc
 def psp_spatial_partition(st:UOp, adev, mode:int) -> UOp:
