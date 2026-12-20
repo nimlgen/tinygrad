@@ -280,7 +280,7 @@ def is_host(b:UOp) -> bool: return any(d.split(":")[0] not in HCQ_DEVS for d in 
 def is_remote(b:UOp) -> bool:
   return (p:=b.storage_base).op in (Ops.PARAM, Ops.ALLOC, Ops.EXTERN) and p.device is not None and is_iface_usb(p.device)
 def node_of(b:UOp) -> str: return d if (d:=to_tuple(b.device)[0]).startswith("CPU:") else host_of(d) # the 8051 that reaches it
-def usb_addr(b:UOp, idx:UOp, dt:DType) -> UOp: return b.getaddr(node_of(b)) + (idx * dt.itemsize).cast(dtypes.uint64) # byte address of b[idx]
+def usb_addr(b:UOp, idx:UOp, dt:DType) -> UOp: return b.without_after.getaddr(node_of(b)) + (idx * dt.itemsize).cast(dtypes.uint64) # of b[idx]
 def usb_deps(b:UOp) -> tuple[UOp, ...]: # deps through views
   return (b.src[1:] if b.op is Ops.AFTER else ()) + (usb_deps(b.src[0]) if b.op in (Ops.BITCAST, Ops.SHRINK, Ops.AFTER) else ())
 # *****************
