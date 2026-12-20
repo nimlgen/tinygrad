@@ -450,34 +450,34 @@ def asm24_xdata() -> UOp: # all of an 8051's xdata from address 0: registers and
 
 def fw_call(addr:int, *done:UOp) -> UOp: return UOp.native(None).call(UOp.const(addr, dtypes.uint16).after(*done)) # the firmware's
 
-def fw_tlp(addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: # n of val's 2 dwords at addr, fmt is the tlp type and its byte enables above
-  x = asm24_xdata()
-  args = [x.bitcast(dtypes.uint64).index(SCRATCH // 8 + i).store(v) for i, v in enumerate((addr, val))]
-  args += [x.bitcast(dtypes.uint16).index(SCRATCH // 2 + 8).store(fmt), x.index(SCRATCH + 18).store(n.cast(dtypes.uint8))]
-  return x.after(fw_call(0x16, *args))
+def fw_tlp(fn:int, addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: # its args in scratch, then its tlp or cfg, a read comes back over val
+  args = [(x:=asm24_xdata()).bitcast(dtypes.uint64).index(SCRATCH // 8 + i).store(v.cast(dtypes.uint64)) for i, v in enumerate((addr, val))]
+  args += [x.bitcast(dtypes.uint16).index(SCRATCH // 2 + 8).store(fmt.cast(dtypes.uint16)), x.index(SCRATCH + 18).store(n.cast(dtypes.uint8))]
+  return x.after(fw_call(fn, *args)).bitcast(dtypes.uint64).index(SCRATCH // 8 + 1).load()
 
 @uopfunc
-def tlp_send(addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: return fw_tlp(addr, val, n, fmt).sink()
+def tlp_send(addr:UOp, val:UOp, n:UOp) -> UOp: return fw_tlp(0x16, addr, val, n, UOp.const(0x0F60, dtypes.uint16)).sink() # n of val's 2 dwords
 
 @uopfunc
-def tlp_read(addr:UOp, n:UOp, out:UOp, fmt:UOp, val:UOp) -> UOp: # the completions come back over val, all ones on an error
-  return out.index(0).store(fw_tlp(addr, val, n, fmt).bitcast(dtypes.uint64).index(SCRATCH // 8 + 1).load()).sink()
+def tlp_read(addr:UOp, n:UOp, out:UOp) -> UOp: # n dwords, all ones on an error
+  return out.index(0).store(fw_tlp(0x16, addr, UOp.const(0, dtypes.uint64), n, UOp.const(0x0F20, dtypes.uint16))).sink()
+
+@uopfunc
+def tlp_cfg(off:UOp, val:UOp, n:UOp, fmt:UOp, out:UOp) -> UOp: # n bytes of config space at off, its bus above
+  return out.index(0).store(fw_tlp(0x1C, off, val, n, fmt).cast(dtypes.uint32)).sink()
 
 @uopfunc
 def tlp_copy(addr:UOp, src:UOp, off:UOp, n:UOp) -> UOp: # dword by dword, from a buffer at byte off or a value
   i = UOp.range((n // 4).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
   word = (src if src.addrspace is AddrSpace.ALU else src.bitcast(dtypes.uint32).index(i + off // 4).load()).cast(dtypes.uint64)
-  return tlp_send(addr + (i * 4).cast(dtypes.uint64), word, UOp.const(1, dtypes.int), UOp.const(0x0F60, dtypes.uint16)).end(i).sink()
+  return tlp_send(addr + (i * 4).cast(dtypes.uint64), word, UOp.const(1, dtypes.int)).end(i).sink()
 
 @uopfunc
 def asm24_ms(ms:UOp) -> UOp: # get_time_ms: the firmware counts a ms when it is polled
   return ms.index(0).store(asm24_xdata().after(fw_call(0x19)).bitcast(dtypes.uint32).index(CLOCK // 4).load().cast(dtypes.uint64)).sink()
 
 @uopfunc
-def asm24_usleep(us:UOp) -> UOp: # a ms at a time, rounded up
-  start = get_time_ms(us)
-  now = get_time_ms(loop:=UOp.loop(next(UOp.unique_num), start))
-  return now.backedge(loop, now - start < (us.cast(dtypes.uint64) + 999) // 1000).sink()
+def asm24_usleep(us:UOp) -> UOp: return fw_call(0x1F, asm24_xdata().bitcast(dtypes.uint32).index(SCRATCH // 4).store(us.cast(dtypes.uint32))).sink()
 
 def tlp_addr(b:UOp, idx:UOp, dt:DType) -> UOp: # a constant offset goes in the address arg: batches share their program
   return (b.shrink(((idx.arg, idx.arg + 1),)).getaddr("CPU") if idx.op is Ops.CONST else usb_addr(b, idx, dt)).after(*usb_deps(b))
@@ -487,50 +487,30 @@ def tlp_store(b:UOp, idx:UOp, v:UOp) -> UOp: # dword by dword
     stored = tlp_store(b, idx.src[0], v.src[0])
     for i, w in zip(idx.src[1:], v.src[1:]): stored = tlp_store(b.after(stored), i, w)
     return stored
-  addr, n = tlp_addr(b, idx, v.dtype), UOp.const(v.dtype.itemsize // 4, dtypes.int)
-  return UOp.native("tlp_send").call(addr, v.cast(dtypes.uint64), n)
+  return tlp_send(tlp_addr(b, idx, v.dtype), v.cast(dtypes.uint64), UOp.const(v.dtype.itemsize // 4, dtypes.int))
 
 def tlp_load(b:UOp, idx:UOp, ld:UOp) -> UOp:
   addr, n, out = tlp_addr(b, idx, ld.dtype), UOp.const(ld.dtype.itemsize // 4, dtypes.int), usb_stack(dtypes.uint64)
-  return out.after(UOp.native("tlp_read").call(addr, n, out.index(0))).index(0).load().cast(ld.dtype)
+  return out.after(tlp_read(addr, n, out.index(0))).index(0).load().cast(ld.dtype)
 
 def on_pcie(b:UOp) -> bool: # a usb gpu's memory, or the memory of the 8051's that is volatile: what python mapped of the gpu
   return is_remote(b) or ((p:=b.storage_base).op in (Ops.PARAM, Ops.EXTERN) and is_node(p.device or "") and p.arg.volatile)
 
-@uopfunc
-def tlp_cfg(off:UOp, val:UOp, n:UOp, fmt:UOp, out:UOp) -> UOp: # n bytes of config space at off (its bus above): a type 1 request past bus 0
-  shift, read = ((off & 3) * 8).cast(dtypes.uint32), usb_stack(dtypes.uint64)
-  be = ((UOp.const(1, dtypes.uint16) << n.cast(dtypes.uint16)) - 1) << (off & 3).cast(dtypes.uint16)
-  fmt = fmt.cast(dtypes.uint16) | (off >> 24).ne(0).cast(dtypes.uint16) | (be << 8)
-  done = tlp_read((off & ~3).cast(dtypes.uint64), UOp.const(1, dtypes.int), read.index(0), fmt, (val << shift).cast(dtypes.uint64))
-  mask = ((UOp.const(1, dtypes.uint64) << (n.cast(dtypes.uint64) * 8)) - 1).cast(dtypes.uint32)
-  return out.index(0).store((read.after(done).index(0).load().cast(dtypes.uint32) >> shift) & mask).sink()
-
 def cfg_rw(buf:UOp, n:UOp, off:UOp, fmt:int) -> UOp: # pread and pwrite of the gpu's config space, the word is in buf
   val, out = buf.load().cast(dtypes.uint32) if fmt & 0x40 else UOp.const(0, dtypes.uint32), usb_stack(dtypes.uint32)
-  done = UOp.native("tlp_cfg").call(off, val, n.cast(dtypes.uint8), UOp.const(fmt, dtypes.uint8), out.index(0))
-  return buf.store(out.after(done).index(0).load().cast(buf.dtype))
+  return buf.store(out.after(tlp_cfg(off, val, n.cast(dtypes.uint8), UOp.const(fmt, dtypes.uint8), out.index(0))).index(0).load().cast(buf.dtype))
 
-pm_asm24 = PatternMatcher([ # how a program on the 8051 reaches the gpu: native stubs, then their bodies
+def pcie_dst(dst:UOp) -> UOp: return usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b))
+
+pm_asm24 = PatternMatcher([ # how a program on the 8051 reaches the gpu: the firmware's calls
   (UPat.native("memcpy").call(UPat.var("dst"), UPat.var("src"), UPat.var("n")), lambda dst, src, n:
-   UOp.native("tlp_copy").call(usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b)), src.src[0], src.src[1] * src.dtype.itemsize, n) \
-     if on_pcie(dst.src[0]) else None),
+   tlp_copy(pcie_dst(dst), src.src[0], src.src[1] * src.dtype.itemsize, n) if on_pcie(dst.src[0]) else None),
   (UPat.native("memset").call(UPat.var("dst"), UPat.const(0).or_casted(), UPat.var("n")), lambda dst, n:
-   UOp.native("tlp_copy").call(usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b)), UOp.const(0, dtypes.uint32),
-                               UOp.const(0, dtypes.int), n) if on_pcie(dst.src[0]) else None),
+   tlp_copy(pcie_dst(dst), UOp.const(0, dtypes.uint32), UOp.const(0, dtypes.int), n) if on_pcie(dst.src[0]) else None),
   (UPat.native("pread").call(UPat(), UPat.var("buf"), UPat.var("n"), UPat.var("off")), lambda buf, n, off: cfg_rw(buf, n, off, 0x04)),
   (UPat.native("pwrite").call(UPat(), UPat.var("buf"), UPat.var("n"), UPat.var("off")), lambda buf, n, off: cfg_rw(buf, n, off, 0x44)),
   (UPat.var("b").index(UPat.var("idx")).store(UPat.var("v")), lambda b, idx, v: tlp_store(b, idx, v) if on_pcie(b) else None),
   (UPat.var("b").index(UPat.var("idx")).load(name="ld"), lambda b, idx, ld: tlp_load(b, idx, ld) if on_pcie(b) else None),
-  # the stubs get their bodies
-  (UPat(Ops.CALL, src=(UPat.native("tlp_send"), UPat.var("addr"), UPat.var("val"), UPat.var("n"))),
-   lambda addr, val, n: tlp_send(addr, val, n, UOp.const(0x0F60, dtypes.uint16))),
-  (UPat(Ops.CALL, src=(UPat.native("tlp_read"), UPat.var("addr"), UPat.var("n"), UPat.var("out"))),
-   lambda addr, n, out: tlp_read(addr, n, out, UOp.const(0x0F20, dtypes.uint16), UOp.const(0, dtypes.uint64))),
-  (UPat(Ops.CALL, src=(UPat.native("tlp_cfg"), UPat.var("off"), UPat.var("val"), UPat.var("n"), UPat.var("fmt"), UPat.var("out"))),
-   lambda off, val, n, fmt, out: tlp_cfg(off, val, n, fmt, out)),
-  (UPat(Ops.CALL, src=(UPat.native("tlp_copy"), UPat.var("addr"), UPat.var("src"), UPat.var("off"), UPat.var("n"))),
-   lambda addr, src, off, n: tlp_copy(addr, src, off, n)),
   (UPat(Ops.CALL, src=(UPat(Ops.SINK, arg=KernelInfo("do_get_time_ms")), UPat.var("ms"))), lambda ms: asm24_ms(ms)),
   (UPat.native("usleep").call(UPat.var("us")), lambda us: asm24_usleep(us)),
 ])
