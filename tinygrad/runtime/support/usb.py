@@ -174,15 +174,21 @@ class USBMMIOInterface(MMIOInterface):
 
 @functools.cache
 def asm24(pcibus:str) -> CustomASM24Controller: # one handle per controller: its gpu and its 8051 share it
-  return CustomASM24Controller(USB3(next(d for d, n in USB3.list_devices(0xADD1, 0x0001) + USB3.list_devices(0x3801, 0x0001) if n == pcibus)))
+  return CustomASM24Controller(USB3(next(d for d, n in asm24_list() if n == pcibus)))
+
+@functools.cache
+def asm24_link(pcibus:str) -> Buffer: # the controller's link: its 8051's runs and its gpu's copies, a failed run is the gpu's error
+  words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (asm24(pcibus).usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
+  return Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
+
+def asm24_list() -> list[tuple[c.POINTER[libusb.struct_libusb_device], str]]: return USB3.list_devices(0xADD1, 1) + USB3.list_devices(0x3801, 1)
 
 class ASM24Node: # the controller's 8051 runs the programs we link and load into its code ram. the map of its memory is ours
   def __init__(self, pcibus:str):
     self.usb, self.bufs, self.code = asm24(pcibus), TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xD000, base=0x3000, wrap=False)
     self.data = BumpAllocator(0x1C00, base=0x4000, wrap=False) # static values of programs, up to the external stack at 0x5C00
     self.loaded, self.gen = dict[tuple[bytes, str, tuple[tuple[str, int], ...]], int](), 0 # programs in the code ram, dropped all at once
-    words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (self.usb.usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
-    Compiled.link_bufs[to_name(f"CPU:{pcibus}", "usb_host")] = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
+    Compiled.link_bufs[to_name(f"CPU:{pcibus}", "usb_host")] = asm24_link(pcibus)
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
     return self.cpu_view(self.bufs.alloc(size), size), []
   def free_sysmem(self, view:MMIOInterface): self.bufs.free(view.addr)
@@ -247,8 +253,8 @@ def usb_bulk(link:UOp, ep:int, data:UOp, n:UOp|int, timeout:int=1000) -> UOp: # 
   return usb_fail(link, rc.minimum(0).minimum(-got.after(rc).index(0).load().ne(n).cast(dtypes.int)))
 
 @uopfunc
-def usb_poke(link:UOp, addr:UOp, val:UOp) -> UOp: # 0xF0 mode 0: a dword
-  return usb_ctrl(link, 0x40, 0xF0, 0x60 | 0x0F00, 0, usb_stack(dtypes.uint64, addr, val.cast(dtypes.uint64)).index(0), 12, 5000).sink()
+def usb_poke(link:UOp, addr:UOp, val:UOp) -> UOp: # a dword: 0xF5 runs the firmware's tlp, its args are addr, val, fmt and n
+  return usb_ctrl(link, 0x40, 0xF5, 0x16, 0, usb_stack(dtypes.uint64, addr, val.cast(dtypes.uint64), 0x10F60).index(0), 19, 5000).sink()
 
 # *****************
 # 3. lower
@@ -527,8 +533,8 @@ def usb_reset(dev):
 def setup_usb_rules(dev): # placeholders the gpu owns
   xfers = [libusb.libusb_alloc_transfer(0).contents for _ in range(2)]
   for t in xfers: t.dev_handle, t.endpoint, t.type, t.timeout = dev.iface.pci_dev.usb.usb.handle, 0x02, libusb.LIBUSB_TRANSFER_TYPE_BULK, 10000
-  words = [ctypes.addressof(x.contents) for x in (dev.iface.pci_dev.usb.usb.handle, USB3.ctx())] + [0] + [ctypes.addressof(t) for t in xfers]
-  host = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=struct.pack('5Q', *words).ljust(HOST_SIZE, b'\0'))
+  host = asm24_link(dev.iface.pci_dev.pcibus)
+  host.host.view(24, 16)[:] = struct.pack('2Q', *map(ctypes.addressof, xfers))
   go = Buffer(dev.device, 4, options=BufferSpec(uncached=True, cpu_access=True, nolru=True), initial_value=bytes(4), allocator=dev.allocator)
   Compiled.link_bufs |= {to_name(dev.device, n): b for n, b in (("usb_host", host), ("usb_go", go), ("usb_asm24", dev.iface.ctrl))}
   dev.error_state = host.view(8, 40) # the link's error word
