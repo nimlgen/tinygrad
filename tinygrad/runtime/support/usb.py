@@ -96,8 +96,47 @@ class CustomASM24Controller:
     if ltssm != 0x78: self.set_pcie_power(True)
     ltssm = self.read(0xB450, 1)[0]
     if ltssm != 0x78: raise RuntimeError(f"PCIe link not up (LTSSM=0x{ltssm:02X}), custom firmware not ready")
+    self.bufs, self.code = TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xCE00, base=0x3200, wrap=False)
+    self.data = BumpAllocator(0x1C00, base=0x4000, wrap=False) # static values of programs, up to the external stack at 0x5C00
+    self.loaded, self.gen = dict[tuple[bytes, str, tuple[tuple[str, int], ...]], int](), 0 # programs in the code ram, dropped all at once
+    # its link: its 8051's runs and its gpu's copies, a failed run is the gpu's error
+    words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
+    self.link = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
 
   def set_pcie_power(self, enabled:bool, timeout:int=10000): self.usb.control_write(0xF3, value=int(enabled), timeout=timeout)
+
+  # the 8051 runs the programs we link and load into its code ram. the map of its memory is ours
+  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
+    return self.cpu_view(self.bufs.alloc(size), size), []
+  def free_sysmem(self, view:MMIOInterface): self.bufs.free(view.addr)
+  def cpu_view(self, addr:int, size:int) -> MMIOInterface: return USBMMIOInterface(self, addr, size, "B", pcimem=False)
+
+  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int|None: # linked at the end of its code and data, then loaded
+    if (addr:=self.loaded.get(key:=(lib, name, links))) is not None: return addr # programs of the same code load once
+    code, data = self.code.base + self.code.ptr, self.data.base + self.data.ptr
+    syms = [f"-Wl-g_{n}={a:#x}" for n, a in links if f"S _{n} Ref".encode() in lib] # the linker refuses a symbol nobody uses
+    locs = ["--code-loc", hex(code), "--xram-loc", hex(data), "--xram-size", hex(self.data.base + self.data.size), "--data-loc", "0x43",
+            "--iram-size", "0x80", "-Wl-bBSEG=2", *syms]
+    with tempfile.TemporaryDirectory() as d:
+      pathlib.Path(d, "p.rel").write_bytes(lib)
+      pathlib.Path(d, "p.lst").touch()
+      ret = subprocess.run([*SDCC, "--nostdlib", "-L", str(sdcc_runtime()), "-l", "xstack", *locs, "p.rel"], cwd=d, capture_output=True, text=True)
+      if ret.returncode or "?ASlink" in ret.stdout: # past the end of the code ram or the xram: every program goes, the caller loads them again
+        if code == self.code.base: raise RuntimeError(f"8051 link failed: {ret.stdout}{ret.stderr}")
+        self.code.ptr, self.data.ptr, self.gen = 0, 0, self.gen + 1
+        self.loaded.clear()
+        return None
+      ihx, sym = (pathlib.Path(d, f"p.{ext}").read_text() for ext in ("ihx", "map"))
+
+    # the image from its hex records, loaded 512 bytes a transfer
+    recs = [(int(line[3:7], 16) - code, bytes.fromhex(line[9:-2])) for line in ihx.splitlines() if line[7:9] == "00"]
+    image = bytearray(max(at + len(rec) for at, rec in recs))
+    for at, rec in recs: image[at:at + len(rec)] = rec
+    if DEBUG >= 2: print(f"8051 {name}: {len(image)} bytes of code at {code:#x}")
+    for off in range(0, len(image), 512): self.usb.control_write(0xF4, self.code.alloc(n:=len(image[off:off+512])), 1, image[off:off+n])
+    self.data.alloc(int(unwrap(re.search(r"C:\s+([0-9A-F]{8})\s+l_XSEG\s", sym)).group(1), 16))
+    self.loaded[key] = int(unwrap(re.search(rf"C:\s+([0-9A-F]{{8}})\s+_{name}\s", sym)).group(1), 16)
+    return self.loaded[key]
 
   def _f0_out(self, fmt_type:int, byte_en:int, address:int, value:int, mode:int=0):
     self.usb.control_write(0xF0, fmt_type | (byte_en << 8), mode & 0x03, struct.pack('<III', address & 0xFFFFFFFF, address >> 32, value), 5000)
@@ -174,52 +213,11 @@ class USBMMIOInterface(MMIOInterface):
 
 @functools.cache
 def asm24(pcibus:str) -> CustomASM24Controller: # one handle per controller: its gpu and its 8051 share it
-  return CustomASM24Controller(USB3(next(d for d, n in asm24_list() if n == pcibus)))
-
-@functools.cache
-def asm24_link(pcibus:str) -> Buffer: # the controller's link: its 8051's runs and its gpu's copies, a failed run is the gpu's error
-  words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (asm24(pcibus).usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
-  return Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
+  ctrl = CustomASM24Controller(USB3(next(d for d, n in asm24_list() if n == pcibus)))
+  Compiled.link_bufs[to_name(f"CPU:{pcibus}", "usb_host")] = ctrl.link
+  return ctrl
 
 def asm24_list() -> list[tuple[c.POINTER[libusb.struct_libusb_device], str]]: return USB3.list_devices(0xADD1, 1) + USB3.list_devices(0x3801, 1)
-
-class ASM24Node: # the controller's 8051 runs the programs we link and load into its code ram. the map of its memory is ours
-  def __init__(self, pcibus:str):
-    self.usb, self.bufs, self.code = asm24(pcibus), TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xCE00, base=0x3200, wrap=False)
-    self.data = BumpAllocator(0x1C00, base=0x4000, wrap=False) # static values of programs, up to the external stack at 0x5C00
-    self.loaded, self.gen = dict[tuple[bytes, str, tuple[tuple[str, int], ...]], int](), 0 # programs in the code ram, dropped all at once
-    Compiled.link_bufs[to_name(f"CPU:{pcibus}", "usb_host")] = asm24_link(pcibus)
-  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
-    return self.cpu_view(self.bufs.alloc(size), size), []
-  def free_sysmem(self, view:MMIOInterface): self.bufs.free(view.addr)
-  def cpu_view(self, addr:int, size:int) -> MMIOInterface: return USBMMIOInterface(self.usb, addr, size, 'B', pcimem=False)
-
-  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int|None: # linked at the end of its code and data, then loaded
-    if (addr:=self.loaded.get(key:=(lib, name, links))) is not None: return addr # programs of the same code load once
-    code, data = self.code.base + self.code.ptr, self.data.base + self.data.ptr
-    syms = [f"-Wl-g_{n}={a:#x}" for n, a in links if f"S _{n} Ref".encode() in lib] # the linker refuses a symbol nobody uses
-    locs = ["--code-loc", hex(code), "--xram-loc", hex(data), "--xram-size", hex(self.data.base + self.data.size), "--data-loc", "0x43",
-            "--iram-size", "0x80", "-Wl-bBSEG=2", *syms]
-    with tempfile.TemporaryDirectory() as d:
-      pathlib.Path(d, "p.rel").write_bytes(lib)
-      pathlib.Path(d, "p.lst").touch()
-      ret = subprocess.run([*SDCC, "--nostdlib", "-L", str(sdcc_runtime()), "-l", "xstack", *locs, "p.rel"], cwd=d, capture_output=True, text=True)
-      if ret.returncode or "?ASlink" in ret.stdout: # past the end of the code ram or the xram: every program goes, the caller loads them again
-        if code == self.code.base: raise RuntimeError(f"8051 link failed: {ret.stdout}{ret.stderr}")
-        self.code.ptr, self.data.ptr, self.gen = 0, 0, self.gen + 1
-        self.loaded.clear()
-        return None
-      ihx, sym = (pathlib.Path(d, f"p.{ext}").read_text() for ext in ("ihx", "map"))
-
-    # the image from its hex records, loaded 512 bytes a transfer
-    recs = [(int(line[3:7], 16) - code, bytes.fromhex(line[9:-2])) for line in ihx.splitlines() if line[7:9] == "00"]
-    image = bytearray(max(at + len(rec) for at, rec in recs))
-    for at, rec in recs: image[at:at + len(rec)] = rec
-    if DEBUG >= 2: print(f"8051 {name}: {len(image)} bytes of code at {code:#x}")
-    for off in range(0, len(image), 512): self.usb.usb.control_write(0xF4, self.code.alloc(n:=len(image[off:off+512])), 1, image[off:off+n])
-    self.data.alloc(int(unwrap(re.search(r"C:\s+([0-9A-F]{8})\s+l_XSEG\s", sym)).group(1), 16))
-    self.loaded[key] = int(unwrap(re.search(rf"C:\s+([0-9A-F]{{8}})\s+_{name}\s", sym)).group(1), 16)
-    return self.loaded[key]
 
 # *****************
 # 1. placeholders
@@ -521,7 +519,7 @@ def usb_reset(dev):
 def setup_usb_rules(dev): # placeholders the gpu owns
   xfers = [libusb.libusb_alloc_transfer(0).contents for _ in range(2)]
   for t in xfers: t.dev_handle, t.endpoint, t.type, t.timeout = dev.iface.pci_dev.usb.usb.handle, 0x02, libusb.LIBUSB_TRANSFER_TYPE_BULK, 10000
-  host = asm24_link(dev.iface.pci_dev.pcibus)
+  host = dev.iface.pci_dev.usb.link
   host.host.view(24, 16)[:] = struct.pack('2Q', *map(ctypes.addressof, xfers))
   go = Buffer(dev.device, 4, options=BufferSpec(uncached=True, cpu_access=True, nolru=True), initial_value=bytes(4), allocator=dev.allocator)
   Compiled.link_bufs |= {to_name(dev.device, n): b for n, b in (("usb_host", host), ("usb_go", go), ("usb_asm24", dev.iface.ctrl))}

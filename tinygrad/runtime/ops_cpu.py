@@ -11,7 +11,7 @@ from tinygrad.renderer.nir import LVPRenderer
 from tinygrad.renderer.x86 import X86Renderer
 from tinygrad.runtime.support.elf import jit_loader
 from tinygrad.runtime.support.system import RemotePCIDevice, RemoteCmd
-from tinygrad.runtime.support.usb import ASM24Node
+from tinygrad.runtime.support.usb import CustomASM24Controller, asm24
 from tinygrad.runtime.support import remote # noqa: F401
 from tinygrad.runtime.autogen import libc
 
@@ -77,11 +77,11 @@ class CPUDevice(Compiled):
 
   def __init__(self, device:str=""):
     self.remote:Any = None
-    if len(parts:=device.split(':')) == 3 and parts[1] == "usb": self.remote = ASM24Node(device[4:]) # CPU:usb:<bus>, the 8051 of a usb gpu
+    if len(parts:=device.split(':')) == 3 and parts[1] == "usb": self.remote = asm24(device[4:]) # CPU:usb:<bus>, the 8051 of a usb gpu
     elif len(parts) == 3: self.remote = RemotePCIDevice("CPU", f"remote:{device[4:]}:0", RemotePCIDevice.connect(parts[1], int(parts[2])))
     arch = {'amd64':'x86_64', 'aarch64':'arm64'}.get(m:=platform.machine().lower(), m)+",native"
     host = select_first_inited([TCCRenderer, CPULLVMRenderer, ClangRenderer], "no host renderer", None, DEV.target("CPU", arch=arch))
-    prg, hcq = (NodeProgram, "SDCC") if isinstance(self.remote, ASM24Node) else (CPUProgram, renderer_name(type(host), "CPU"))
+    prg, hcq = (NodeProgram, "SDCC") if isinstance(self.remote, CustomASM24Controller) else (CPUProgram, renderer_name(type(host), "CPU"))
     super().__init__(device, HostAllocator(self), prg, arch=arch, props={"copy": 0, "hcq": hcq})
 
   def synchronize(self, timeout:int|None=None):
