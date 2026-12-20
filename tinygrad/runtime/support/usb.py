@@ -1,4 +1,4 @@
-import ctypes, struct, time, functools, itertools, subprocess, tempfile, pathlib, re
+import ctypes, struct, functools, itertools, subprocess, tempfile, pathlib, re
 from typing import cast, Callable
 from tinygrad.runtime.autogen import libusb, libc
 from tinygrad.helpers import DEBUG, to_mv, round_up, ceildiv, to_tuple, unwrap
@@ -102,40 +102,14 @@ class CustomASM24Controller:
   def _f0_out(self, fmt_type:int, byte_en:int, address:int, value:int, mode:int=0):
     self.usb.control_write(0xF0, fmt_type | (byte_en << 8), mode & 0x03, struct.pack('<III', address & 0xFFFFFFFF, address >> 32, value), 5000)
 
-  def _f0_in(self) -> tuple[int, int, int]:
-    data = self.usb.control_read(0xF0, 8, timeout=5000)
-    return struct.unpack_from('<I', data)[0], (data[4] >> 5) & 0x7, data[7]
-
-  def pcie_request(self, fmt_type:int, address:int, value:int|None=None, size:int=4, cnt:int=10):
-    assert size > 0 and size <= 4, f"Invalid size {size}"
-    if DEBUG >= 5: print("pcie_request", hex(fmt_type), hex(address), value, size)
-
-    offset = address & 0x3
-    byte_en = ((1 << size) - 1) << offset
-    self._f0_out(fmt_type, byte_en, address & ~0x3, (value << (8 * offset)) if value is not None else 0)
-
-    # Fast path: memory writes and messages don't return completions.
-    if ((fmt_type & 0b11011111) == 0b01000000) or ((fmt_type & 0b10111000) == 0b00110000): return
-
-    # Read TLPs and config writes: read completion via 0xF0 IN. Retry on error/timeout.
-    data, cpl_status, ret_status = self._f0_in()
-    if ret_status != 0:
-      time.sleep(0.001)  # TODO: this sleep is very picky
-      if cnt > 0: return self.pcie_request(fmt_type, address, value, size, cnt=cnt-1)
-      raise RuntimeError(f"TLP error after retries: ret_status={ret_status}, address={address:#x}")
-
-    if cpl_status:
-      status_map = {0b001: f"Unsupported Request: {address:#x}", 0b100: "Completer Abort", 0b010: "Config Retry"}
-      raise RuntimeError(f"TLP completion status: {status_map.get(cpl_status, f'Reserved (0b{cpl_status:03b})')}")
-
-    if value is None: return (data >> (8 * offset)) & ((1 << (8 * size)) - 1)
+  def fw(self, fn:int, addr:int, val:int, n:int, fmt:int) -> int: # one of the firmware's calls (0xF5), its args back: a read's data
+    self.usb.control_write(0xF5, fn, data=struct.pack('<QQHB', addr, val, fmt, n), timeout=5000)
+    return struct.unpack_from('<I', self.usb.control_read(0xF5, 19), 8)[0]
 
   def pcie_cfg_req(self, byte_addr:int, bus:int=1, dev:int=0, fn:int=0, value:int|None=None, size:int=4):
     assert byte_addr >> 12 == 0 and bus >> 8 == 0 and dev >> 5 == 0 and fn >> 3 == 0
     if value is not None: self.cfg_writes.append((bus, byte_addr, value, size)) # the setup a reset of the gpu takes, its host writes it again
-    fmt_type = (0x44 if value is not None else 0x4) | int(bus > 0)
-    address = (bus << 24) | (dev << 19) | (fn << 16) | (byte_addr & 0xfff)
-    return self.pcie_request(fmt_type, address, value, size)
+    return self.fw(0x1C, (bus << 24) | (dev << 19) | (fn << 16) | byte_addr, value or 0, size, 0x04 if value is None else 0x44)
 
   def pcie_mem_write(self, address:int, data:bytes):
     """Streaming PCIe memory write via 0xF0 mode 1 + bulk OUT. Data is little-endian dwords on the wire."""
@@ -448,7 +422,8 @@ def asm24_xdata() -> UOp: # all of an 8051's xdata from address 0: registers and
   p = UOp.param(0, dtypes.uint8, 0x10000, volatile=True)
   return UOp(Ops.REFPARAM, src=(p.src[0], UOp.const(0, dtypes.uint64)), arg=p.arg)
 
-def fw_call(addr:int, *done:UOp) -> UOp: return UOp.native(None).call(UOp.const(addr, dtypes.uint16).after(*done)) # the firmware's
+def fw_call(fn:int, *done:UOp) -> UOp: # a call of the firmware's, its args at scratch
+  return UOp.native(None).call(UOp.const(fn, dtypes.uint16).after(*done), UOp.const(SCRATCH, dtypes.uint16))
 
 def fw_tlp(fn:int, addr:UOp, val:UOp, n:UOp, fmt:UOp) -> UOp: # its args in scratch, then its tlp or cfg, a read comes back over val
   args = [(x:=asm24_xdata()).bitcast(dtypes.uint64).index(SCRATCH // 8 + i).store(v.cast(dtypes.uint64)) for i, v in enumerate((addr, val))]
