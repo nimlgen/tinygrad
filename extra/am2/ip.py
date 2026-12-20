@@ -83,9 +83,8 @@ def RCFG(st:UOp, off:UOp|int, size:UOp|int, fn=libc.pread, val:UOp|int=0) -> tup
   st = st.after(am_cfg(st, fn, *args, word.index(0), name=f"am_{fn.__name__}")) # a name each: they share no program
   return st, word.after(st).index(0).load()
 
-def WCFG(st:UOp, off:UOp|int, val:UOp|int, size:UOp|int, flush=True) -> UOp: # read back to flush
-  st = RCFG(st, off, size, libc.pwrite, val)[0]
-  return RCFG(st, off, size)[0] if flush else st
+def WCFG(st:UOp, off:UOp|int, val:UOp|int, size:UOp|int) -> UOp: # read back to flush
+  return RCFG(RCFG(st, off, size, libc.pwrite, val)[0], off, size)[0]
 
 
 # **** pci: what an os does for a gpu behind bridges. a host without one runs it, and again after the gpu's reset
@@ -98,20 +97,19 @@ def am_for(st:UOp, n:int, body) -> UOp: # body(st, i) n times
 
 @uopfunc
 def pci_setup(st:UOp, adev, gpu_bus:int=4, mem_base:int=0x10000000, pref_mem_base:int=32 << 30) -> UOp:
-  def write(st:UOp, off:UOp|int, val:UOp|int, size:int) -> UOp: return WCFG(st, off, val, size, flush=False)
   def bridge(st:UOp, bus:UOp) -> UOp: # the config offsets are the gpu's: its bridges are on the buses below
     at = (bus - gpu_bus) * (1 << 24)
     # All 3 values must be written at the same time.
-    st = write(st, at + pci.PCI_PRIMARY_BUS, (bus.cast(dtypes.uint32) + 1) * 256 + (gpu_bus << 16), 4)
+    st = WCFG(st, at + pci.PCI_PRIMARY_BUS, (bus.cast(dtypes.uint32) + 1) * 256 + (gpu_bus << 16), 4)
 
-    st = write(st, at + pci.PCI_MEMORY_BASE, (mem_base >> 16) & 0xffff, 2)
-    st = write(st, at + pci.PCI_MEMORY_LIMIT, 0xffff, 2)
-    st = write(st, at + pci.PCI_PREF_MEMORY_BASE, (pref_mem_base >> 16) & 0xffff, 2)
-    st = write(st, at + pci.PCI_PREF_MEMORY_LIMIT, 0xffff, 2)
-    st = write(st, at + pci.PCI_PREF_BASE_UPPER32, pref_mem_base >> 32, 4)
-    st = write(st, at + pci.PCI_PREF_LIMIT_UPPER32, 0xffffffff, 4)
+    st = WCFG(st, at + pci.PCI_MEMORY_BASE, (mem_base >> 16) & 0xffff, 2)
+    st = WCFG(st, at + pci.PCI_MEMORY_LIMIT, 0xffff, 2)
+    st = WCFG(st, at + pci.PCI_PREF_MEMORY_BASE, (pref_mem_base >> 16) & 0xffff, 2)
+    st = WCFG(st, at + pci.PCI_PREF_MEMORY_LIMIT, 0xffff, 2)
+    st = WCFG(st, at + pci.PCI_PREF_BASE_UPPER32, pref_mem_base >> 32, 4)
+    st = WCFG(st, at + pci.PCI_PREF_LIMIT_UPPER32, 0xffffffff, 4)
 
-    return write(st, at + pci.PCI_COMMAND, pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, 1)
+    return WCFG(st, at + pci.PCI_COMMAND, pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, 1)
   st = am_for(st, gpu_bus, bridge)
 
   # resize bar 0: a bounded walk of the extended capabilities, it stays at 0 once it is over
@@ -124,7 +122,7 @@ def pci_setup(st:UOp, adev, gpu_bus:int=4, mem_base:int=0x10000000, pref_mem_bas
       st, ctrl = RCFG(st, cap + 0x08, 4)
       def bit(st:UOp, i:UOp) -> UOp: return top.after(st).index(0).store(top.after(st).index(0).load() + (sizes >> 5 >> i).ne(0).cast(dtypes.uint32))
       st = am_for(st.after(top.after(st).index(0).store(0)), 27, bit)
-      return write(st, cap + 0x08, (ctrl & 0xffffe0ff) | (top.after(st).index(0).load() << 8), 4)
+      return WCFG(st, cap + 0x08, (ctrl & 0xffffe0ff) | (top.after(st).index(0).load() << 8), 4)
     st = UOp.cond(cap.ne(0) & (hdr & 0xffff).eq(pci.PCI_EXT_CAP_ID_REBAR), resize, st)
     return cap_ptr.after(st).index(0).store(cap.ne(0).where((hdr >> 20) & 0xffc, 0))
   st = am_for(st.after(cap_ptr.after(st).index(0).store(0x100)), 48, ext_cap)
@@ -139,16 +137,16 @@ def pci_setup(st:UOp, adev, gpu_bus:int=4, mem_base:int=0x10000000, pref_mem_bas
     bar_mem, bar_64 = ((cfg & pci.PCI_BASE_ADDRESS_MEM_PREFETCH) >> 3).cast(dtypes.int), (cfg & pci.PCI_BASE_ADDRESS_MEM_TYPE_64).ne(0)
     is_bar = (cfg & pci.PCI_BASE_ADDRESS_SPACE).eq(pci.PCI_BASE_ADDRESS_SPACE_MEMORY) & skip.after(st).index(0).load().eq(0)
     def assign(st:UOp) -> UOp:
-      st, lo = RCFG(write(st, bar_off, 0xffffffff, 4), bar_off, 4)
-      st, hi = RCFG(UOp.cond(bar_64, lambda st: write(st, bar_off + 4, 0xffffffff, 4), st), bar_off + 4, 4)
+      st, lo = RCFG(WCFG(st, bar_off, 0xffffffff, 4), bar_off, 4)
+      st, hi = RCFG(UOp.cond(bar_64, lambda st: WCFG(st, bar_off + 4, 0xffffffff, 4), st), bar_off + 4, 4)
 
       # the size in two words: 64 bits are costly on a small host
       size_lo = ((lo & 0xfffffff0) ^ 0xffffffff) + 1
       size_hi = bar_64.where((hi ^ 0xffffffff) + size_lo.eq(0).cast(dtypes.uint32), 0)
 
       addr = mem_space.after(st).index(bar_mem).load()
-      st = write(st, bar_off, addr << 21, 4)
-      st = UOp.cond(bar_64, lambda st: write(st, bar_off + 4, addr >> 11, 4), st)
+      st = WCFG(st, bar_off, addr << 21, 4)
+      st = UOp.cond(bar_64, lambda st: WCFG(st, bar_off + 4, addr >> 11, 4), st)
 
       st = st.after(*[out.after(st).index(i * 4 + j).store(word) for j, word in enumerate((addr << 21, addr >> 11, size_lo, size_hi))])
       return mem_space.after(st).index(bar_mem).store(addr + (size_hi << 11) + (size_lo >> 21) + (size_lo & 0x1fffff).ne(0).cast(dtypes.uint32))
@@ -156,7 +154,7 @@ def pci_setup(st:UOp, adev, gpu_bus:int=4, mem_base:int=0x10000000, pref_mem_bas
     return skip.after(st).index(0).store((is_bar & bar_64).cast(dtypes.uint32))
   st = am_for(st, 6, bar)
 
-  return write(st, pci.PCI_COMMAND, pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, 1).sink()
+  return WCFG(st, pci.PCI_COMMAND, pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, 1).sink()
 
 def RREG32(st:UOp, adev, reg:str, inst=0) -> tuple[UOp, UOp]:
   if (addr:=adev.regs[reg].addr[inst]) < len(adev.mmio): return am_load(st, am_mem(adev, "mmio"), addr * 4)

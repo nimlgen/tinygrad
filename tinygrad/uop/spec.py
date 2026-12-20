@@ -44,10 +44,9 @@ def matches_dtype(x:UOp, dtype:DType) -> bool: return x.dtype == dtype or x.base
 p_size = UPat.any(UPat.cvar(dtype=dtypes.weakint), UPat(Ops.STACK, src=()))
 # these ops can be used in the tensor graph and programs
 spec_shared = PatternMatcher([
-  # a host that links the buffers of the link has them, and their addresses, in its programs
+  # a host that links its programs has the named buffers of the link, and their addresses on devices, as symbols
   (UPat(Ops.EXTERN, src=(p_size,), name="x"), lambda x: isinstance(x.arg, ParamArg) and x.arg.name is not None),
-  (UPat(Ops.GETADDR, dtypes.uint64, src=(UPat((Ops.EXTERN, Ops.SHRINK, Ops.BITCAST)).or_after(),), name="x"),
-   lambda x: x.src[0].storage_base.op is Ops.EXTERN),
+  (UPat(Ops.GETADDR, dtypes.uint64, src=(UPat((Ops.EXTERN, Ops.SHRINK, Ops.BITCAST)).or_after(),)), lambda: True),
   # NOTE: for testing, we let sinks be anything
   (UPat(Ops.SINK, dtypes.void), lambda: True),
 

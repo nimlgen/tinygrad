@@ -13,8 +13,6 @@ base_rewrite = PatternMatcher([
 
   # range/loop/if/endif
   (UPat(Ops.RANGE, dtypes.void), lambda ctx: "for (;;) {"),
-  (UPat(Ops.RANGE, src=(UPat.any(c:=UPat(dtype=dtypes.bool).cast(name="c"), c.f(Ops.AFTER, allow_any_len=True)),), name="x"), # runs at most once
-   lambda ctx,x,c: f"if ({ctx[c.src[0]]}) {{ {ctx.render_dtype(x.dtype)} {ctx[x]} = 0;"),
   (UPat(Ops.RANGE, name="x"),
    lambda ctx,x: f"for ({ctx.render_dtype(x.dtype)} {ctx[x]} = 0; {ctx[x]} < {ctx[x.src[0]]}; {ctx[x]}++) {{"),
   (UPat(Ops.BACKEDGE, src=(UPat(), UPat(Ops.RANGE), UPat(name="c", dtype=dtypes.bool))), lambda ctx,c: f"  if (!({ctx[c]})) {{ break; }}\n}}"),
@@ -346,21 +344,19 @@ class SDCCRenderer(CStyleLanguage): # C for the 8051: int is 16 bits, data is xd
     # a table lives in xdata: a local would be on the external stack, and nothing runs the initializers of a loaded program
     (UPat(Ops.BINARY, name="x"), lambda ctx,x: f"static unsigned char {ctx[x]}[{len(x.arg)}]; for (int i = 0; i < {len(x.arg)}; i++) "
      f'{ctx[x]}[i] = "' + "".join(f"\\x{b:02x}" for b in x.arg) + '"[i];'),
-    # a buffer of the link is a symbol at its address, the address of it on a device is a symbol at a cell that holds it: the node links them
-    (UPat((Ops.EXTERN, Ops.GETADDR), name="x"), lambda ctx,x: ctx.render_link(x)),
+    (UPat((Ops.EXTERN, Ops.GETADDR), name="x"), lambda ctx,x: ctx.link(x)[1]),
+    # a range of a bool runs at most once: an if is a third of the loop's code
+    (UPat(Ops.RANGE, src=(UPat(dtype=dtypes.bool).cast(name="c").or_after(),), name="x"),
+     lambda ctx,x,c: f"if ({ctx[c.src[0]]}) {{ {ctx.render_dtype(x.dtype)} {ctx[x]} = 0;"),
   ]) + base_rewrite
-  def render_link(self, x:UOp) -> str: # L_<name>, and L_<name>__<the device in hex>
-    if x.op is Ops.EXTERN:
-      self.syms.add(f"extern __xdata unsigned char L_{x.arg.name}[];")
-      return f"(({self.param_type(x)})L_{x.arg.name})"
+  def link(self, x:UOp) -> tuple[str, str]: # the node links a buffer of the link as L_<name>, and a cell with its address on a device
+    if x.op is Ops.EXTERN: return f"extern __xdata unsigned char L_{x.arg.name}[];", f"(({self.param_type(x)})L_{x.arg.name})"
     base, off = x.src[0].buffer_view
-    self.syms.add(f"extern __xdata unsigned long long {(sym:=f'L_{base.arg.name}__{to_tuple(x.arg)[0].encode().hex()}')};")
-    return f"({sym}+{off}ull)"
-  def _render(self, uops:list[UOp]):
-    self.syms: set[str] = set()
-    return super()._render(uops)
+    sym = f"L_{base.arg.name}__{to_tuple(x.arg)[0].encode().hex()}"
+    return f"extern __xdata unsigned long long {sym};", f"({sym}+{off}ull)"
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    return super().render_kernel(function_name, kernel, bufs, uops, sorted(self.syms) + (prefix or []))
+    links = dedup(self.link(u)[0] for u in uops if u.op in (Ops.EXTERN, Ops.GETADDR))
+    return super().render_kernel(function_name, kernel, bufs, uops, links + (prefix or []))
   def _render_dtype(self, *args, **kwargs): return "__xdata " * (t:=super()._render_dtype(*args, **kwargs)).endswith("*") + t # pointers are xdata's
   def render_def(self, u:UOp, name:str, val:str) -> str: # a wide value lives in xdata, a byte in a register
     return f"static {self.render_type(u)} {name}; {name} = {val}" if u.dtype.itemsize > 2 else super().render_def(u, name, val)
