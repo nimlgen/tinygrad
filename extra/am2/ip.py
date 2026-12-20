@@ -14,7 +14,7 @@ from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch
 
-AM_DEBUG, VERSION = getenv("AM_DEBUG", 0), 0xA000000D
+AM_DEBUG, VERSION = getenv("AM_DEBUG", 0), 0xA200000D # not am's: the two lay the gpu's memory out differently, each boots in full after the other
 
 # **** state
 

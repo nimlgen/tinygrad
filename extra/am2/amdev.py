@@ -2,7 +2,7 @@ from __future__ import annotations
 import ctypes, collections, functools, array
 from typing import cast
 from types import SimpleNamespace
-from tinygrad.helpers import getenv, DEBUG, to_mv, to_name, to_function_name
+from tinygrad.helpers import getenv, DEBUG, to_mv, to_name
 from tinygrad.device import Buffer, BufferSpec, Compiled
 from tinygrad.uop.ops import UOp
 from tinygrad.runtime.autogen.am import am

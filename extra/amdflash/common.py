@@ -4,26 +4,29 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path: sys.path.insert(0, str(ROOT))
-from tinygrad.runtime.support.usb import USB3
-from tinygrad.runtime.support.system import PCIDevice, System, USBPCIDevice
+from types import SimpleNamespace
+from typing import cast
+from tinygrad.device import Buffer, Compiled
+from tinygrad.runtime.support.usb import asm24, asm24_list, asm24_open
+from tinygrad.runtime.support.system import PCIDevice, System
 
-USB_IDS = ((0x3801, 0x0001), (0xADD1, 0x0001))
 NAVI31_DEVICES = ((0xffff, (0x744c,)),)
 
+def usb_gpu(_, bus: str): # the bars of the gpu of a usb controller, as its 8051 reaches them
+  dev = asm24_open(asm24(bus))
+  return SimpleNamespace(map_bar=lambda bar, fmt='B': cast(Buffer, Compiled.link_bufs[dev.bars[bar].arg.name]).host.view(fmt=fmt))
 
 def open_gpu(index: int = 0, transport: str = 'auto') -> PCIDevice:
   """Open an AMD GPU through tinygrad's transport-independent PCI interface."""
   if transport not in ('auto', 'usb', 'pci'): raise ValueError(f"unsupported transport {transport!r}")
   candidates = []
-  if transport in ('auto', 'usb'):
-    for vendor, product in USB_IDS:
-      candidates += [(USBPCIDevice, dev) for dev in USB3.list_devices(vendor, product)]
+  if transport in ('auto', 'usb'): candidates += [(usb_gpu, bus) for _, bus in asm24_list()]
   if transport in ('auto', 'pci'):
     candidates += System.list_devices(0x1002, NAVI31_DEVICES)
   if not candidates: raise RuntimeError(f"no supported {transport} AMD GPU found")
   if not 0 <= index < len(candidates): raise RuntimeError(f"device index {index} out of range (found {len(candidates)})")
   cls, descriptor = candidates[index]
-  return cls("AM", *descriptor) if cls is USBPCIDevice else cls("AM", descriptor)
+  return cls("AM", descriptor)
 
 
 class MMIO:
