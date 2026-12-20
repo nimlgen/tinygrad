@@ -327,9 +327,12 @@ def merge_batch(batch:UOp, profile:bool) -> UOp:
                     [c.body.key if c.body.op is Ops.PROGRAM else None for c in calls], bufs, map(get_call_outs_ins, calls)))
   info = HCQInfo(tuple(queues), kernels=kerns,
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
-  call, host = sink.call(*(slots.values() if profile else ()), hcq=info), host_of(queue_of[0][0])
-  while host_of(host) != host:
-    call, host = UOp.sink(make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=()), arg=sink.arg).call(*call.src[1:], hcq=info), host_of(host)
+  return on_host(sink.call(*(slots.values() if profile else ()), hcq=info), host_of(queue_of[0][0]), hcq=info)
+
+def on_host(call:UOp, host:str, **kwargs) -> UOp: # a call on a cpu that is not this machine is a submit on it, its own host runs that
+  while host.split(":")[0] in HOST_DEVS and host_of(host) != host:
+    submit = make_submit(call, q=queue_param(host, "COMPUTE:0"), deps=())
+    call, host = UOp.sink(submit, arg=call.body.arg).call(*call.src[1:], **kwargs), host_of(host)
   return call
 
 def merge_run(run:UOp, profile:bool) -> UOp: # the batches of a run are one call: no batch of an rdma copy between nodes waits alone
@@ -337,7 +340,10 @@ def merge_run(run:UOp, profile:bool) -> UOp: # the batches of a run are one call
   sink = UOp.sink(*[s for c in calls for s in c.body.src], arg=calls[0].body.arg)
   return sink.call(*[a for c in calls for a in c.src[1:]], hcq=sum([c.arg.hcq for c in calls[1:]], calls[0].arg.hcq))
 
-def merge(l:UOp, profile:bool) -> UOp: return l.replace(src=tuple(merge_run(r, profile) if r.op is Ops.LINEAR else r for r in l.src))
+def merge(l:UOp, profile:bool) -> UOp: # a function of a host is a call of its own: no queue, the same submit
+  fns = [c for c in l.src if c.op is Ops.CALL and c.body.op is Ops.SINK and c.arg.hcq is None]
+  hosted = {c: on_host(c, Device.canonicalize(to_tuple(c.device)[0])) for c in fns}
+  return l.replace(src=tuple(merge_run(r, profile) if r.op is Ops.LINEAR else hosted.get(r, r) for r in l.src))
 
 def sched_batches(l:UOp, profile:bool) -> UOp:
   l = enqueue(l)

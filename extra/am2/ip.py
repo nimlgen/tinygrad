@@ -11,8 +11,7 @@ from tinygrad.runtime.support import memory
 from tinygrad.runtime.support.amd import import_module
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear
-from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch, make_submit, queue_param
-from tinygrad.device import host_of
+from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch
 
 AM_DEBUG, VERSION = getenv("AM_DEBUG", 0), 0xA000000D
 
@@ -30,7 +29,6 @@ def am_set(st:UOp, word:int, val:UOp|int) -> UOp: return st.after(st.index(word)
 
 def am_run(adev, fn, *args) -> int: # run a uopfunc of the gpu on the cpu it is on: raise its first error, or give its RET
   call = UOp.sink(fn(am_state(adev), adev, *args), arg=KernelInfo(f"am_{fn.__name__}", optimized=True)).call()
-  if host_of(adev.host) != adev.host: call = UOp.sink(make_submit(call, q=queue_param(adev.host, "COMPUTE:0"), deps=()), arg=call.body.arg).call()
   run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True)), update_stats=False)
   if (code:=adev.state[ERR]) == 0: return adev.state[RET]
   adev.state[ERR] = 0
