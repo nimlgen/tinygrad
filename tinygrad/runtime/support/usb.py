@@ -64,27 +64,17 @@ class USB3:
     checked(libusb.libusb_claim_interface)(self.handle, 0)
     checked(libusb.libusb_set_interface_alt_setting)(self.handle, 0, 0)
 
-  def control_write(self, request:int, value:int=0, index:int=0, data:bytes=b'', timeout:int=1000):
-    assert len(data) <= len(self._ctrl_mv)
-    self._ctrl_mv[:len(data)] = data
-    assert checked(libusb.libusb_control_transfer)(self.handle, 0x40, request, value, index, self._ctrl_buf, len(data), timeout) == len(data)
-
-  def control_read(self, request:int, length:int, value:int=0, index:int=0, timeout:int=1000) -> memoryview:
-    assert length <= len(self._ctrl_mv)
-    assert checked(libusb.libusb_control_transfer)(self.handle, 0xC0, request, value, index, self._ctrl_buf, length, timeout) == length
+  def control(self, request:int, value:int=0, index:int=0, data:bytes=b'', timeout:int=1000, length:int=0) -> memoryview: # in when length
+    self._ctrl_mv[:len(data)], n = data, length or len(data)
+    got = checked(libusb.libusb_control_transfer)(self.handle, 0xC0 if length else 0x40, request, value, index, self._ctrl_buf, n, timeout)
+    if got != n: raise RuntimeError(f"control 0x{request:02X} short: {got}/{n} bytes")
     return self._ctrl_mv[:length]
 
-  def bulk_write(self, payload:bytes, timeout:int=1000):
-    if len(payload) > len(self._bulk_mv): self._bulk_buf, self._bulk_mv = alloc_cbuffer(len(payload))
-    self._bulk_mv[:len(payload)] = payload
-    checked(libusb.libusb_bulk_transfer, "bulk OUT 0x02 failed") \
-      (self.handle, 0x02, self._bulk_buf, len(payload), self._transferred, timeout)
-    assert self._transferred.value == len(payload), f"bulk OUT short write: {self._transferred.value}/{len(payload)} bytes"
-
-  def bulk_read(self, length:int, timeout:int=1000) -> memoryview:
-    if length > len(self._bulk_mv): self._bulk_buf, self._bulk_mv = alloc_cbuffer(length)
-    checked(libusb.libusb_bulk_transfer, "bulk IN 0x81 failed")(self.handle, 0x81, self._bulk_buf, length, self._transferred, timeout)
-    if self._transferred.value != length: raise RuntimeError(f"bulk IN short read: {self._transferred.value}/{length} bytes")
+  def bulk(self, data:bytes=b'', timeout:int=1000, length:int=0) -> memoryview: # in on 0x81 when length, else out on 0x02
+    if (n:=length or len(data)) > len(self._bulk_mv): self._bulk_buf, self._bulk_mv = alloc_cbuffer(n)
+    self._bulk_mv[:len(data)] = data
+    checked(libusb.libusb_bulk_transfer)(self.handle, 0x81 if length else 0x02, self._bulk_buf, n, self._transferred, timeout)
+    if self._transferred.value != n: raise RuntimeError(f"bulk {'IN' if length else 'OUT'} short: {self._transferred.value}/{n} bytes")
     return self._bulk_mv[:length]
 
 class CustomASM24Controller:
@@ -103,7 +93,7 @@ class CustomASM24Controller:
     words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
     self.link = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
 
-  def set_pcie_power(self, enabled:bool, timeout:int=10000): self.usb.control_write(0xF3, value=int(enabled), timeout=timeout)
+  def set_pcie_power(self, enabled:bool, timeout:int=10000): self.usb.control(0xF3, value=int(enabled), timeout=timeout)
 
   # the 8051 runs the programs we link and load into its code ram. the map of its memory is ours
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
@@ -133,14 +123,14 @@ class CustomASM24Controller:
     image = bytearray(max(at + len(rec) for at, rec in recs))
     for at, rec in recs: image[at:at + len(rec)] = rec
     if DEBUG >= 2: print(f"8051 {name}: {len(image)} bytes of code at {code:#x}")
-    for off in range(0, len(image), 512): self.usb.control_write(0xF4, self.code.alloc(n:=len(image[off:off+512])), 1, image[off:off+n])
+    for off in range(0, len(image), 512): self.usb.control(0xF4, self.code.alloc(n:=len(image[off:off+512])), 1, image[off:off+n])
     self.data.alloc(int(unwrap(re.search(r"C:\s+([0-9A-F]{8})\s+l_XSEG\s", sym)).group(1), 16))
     self.loaded[key] = int(unwrap(re.search(rf"C:\s+([0-9A-F]{{8}})\s+_{name}\s", sym)).group(1), 16)
     return self.loaded[key]
 
   def fw(self, fn:int, addr:int, val:int, n:int, fmt:int) -> int: # one of the firmware's calls (0xF5), its args back: a read's data
-    self.usb.control_write(0xF5, fn, data=struct.pack('<QQHB', addr, val, fmt, n), timeout=5000)
-    return struct.unpack_from('<I', self.usb.control_read(0xF5, 19), 8)[0]
+    self.usb.control(0xF5, fn, data=struct.pack('<QQHB', addr, val, fmt, n), timeout=5000)
+    return struct.unpack_from('<I', self.usb.control(0xF5, length=19), 8)[0]
 
   def pcie_cfg_req(self, byte_addr:int, bus:int=1, dev:int=0, fn:int=0, value:int|None=None, size:int=4):
     assert byte_addr >> 12 == 0 and bus >> 8 == 0 and dev >> 5 == 0 and fn >> 3 == 0
@@ -148,22 +138,22 @@ class CustomASM24Controller:
     return self.fw(0x1C, (bus << 24) | (dev << 19) | (fn << 16) | byte_addr, value or 0, size, 0x04 if value is None else 0x44)
 
   def xfer_read(self, bar:int|None, at:int, n:int) -> bytes|memoryview: # the gpu's memory: 0xF0 then bulk in. its xdata: 0xE4
-    if bar is None: return b''.join(bytes(self.usb.control_read(0xE4, min(0xFF, n - off), value=at + off)) for off in range(0, n, 0xFF))
+    if bar is None: return b''.join(bytes(self.usb.control(0xE4, at + off, length=min(0xFF, n - off))) for off in range(0, n, 0xFF))
     assert n % 4 == 0 and at % 4 == 0, f"pcie reads are whole dwords, got {at=:#x} {n=}"
-    self.usb.control_write(0xF0, 0x0F20, 2, struct.pack('<QI', at, n // 4), 5000)
-    return self.usb.bulk_read(n, timeout=30000)
+    self.usb.control(0xF0, 0x0F20, 2, struct.pack('<QI', at, n // 4), 5000)
+    return self.usb.bulk(length=n, timeout=30000)
 
   def xfer_write(self, bar:int|None, at:int, data:bytes): # the gpu's memory: 0xF0 then bulk out. its xdata: 0xF4, the sram's window 0xF2
     if bar is None and at == 0xf000: # the sram in whole sectors
-      self.usb.control_write(0xF2, value=ceildiv(len(data), 512), index=ceildiv(len(data), 0x4000) << 8)
-      self.usb.bulk_write(data.ljust(round_up(len(data), 512), b'\0'))
+      self.usb.control(0xF2, value=ceildiv(len(data), 512), index=ceildiv(len(data), 0x4000) << 8)
+      self.usb.bulk(data.ljust(round_up(len(data), 512), b'\0'))
     elif bar is None:
-      for off in range(0, len(data), 512): self.usb.control_write(0xF4, at + off, 0, data[off:off+512])
+      for off in range(0, len(data), 512): self.usb.control(0xF4, at + off, 0, data[off:off+512])
     else:
       assert len(data) % 4 == 0 and at % 4 == 0, f"pcie writes are whole dwords, got {at=:#x} n={len(data)}"
       for off in range(0, len(data), STREAM):
-        self.usb.control_write(0xF0, 0x0F60, 1, struct.pack('<QI', at + off, len(chunk:=data[off:off+STREAM]) // 4), 5000)
-        self.usb.bulk_write(chunk)
+        self.usb.control(0xF0, 0x0F60, 1, struct.pack('<QI', at + off, len(chunk:=data[off:off+STREAM]) // 4), 5000)
+        self.usb.bulk(chunk)
 
 @functools.cache
 def asm24(pcibus:str) -> CustomASM24Controller: # one handle per controller: its gpu and its 8051 share it

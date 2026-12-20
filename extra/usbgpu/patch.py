@@ -81,9 +81,9 @@ part2 = patched_fw[0xff00:]
 
 def send_batch(cdbs:list[bytes], odata:list[bytes|None]|None=None, tags=itertools.count(1)): # scsi commands over bulk, the stock firmware's
   for cdb, data in zip(cdbs, odata or [None] * len(cdbs)):
-    dev.bulk_write(struct.pack("<IIIBBB16s", 0x43425355, tag:=next(tags), len(data) if data is not None else 0, 0, 0, len(cdb), cdb))
-    if data is not None: dev.bulk_write(data)
-    sig, rtag, _, status = struct.unpack("<IIIB", dev.bulk_read(13, timeout=2000))
+    dev.bulk(struct.pack("<IIIBBB16s", 0x43425355, tag:=next(tags), len(data) if data is not None else 0, 0, 0, len(cdb), cdb))
+    if data is not None: dev.bulk(data)
+    sig, rtag, _, status = struct.unpack("<IIIB", dev.bulk(length=13, timeout=2000))
     assert (sig, rtag, status) == (0x53425355, tag, 0)
 
 # config patch
