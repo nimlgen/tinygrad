@@ -41,7 +41,7 @@ class USB3:
     return ret
 
   def __init__(self, dev:c.POINTER[libusb.struct_libusb_device], *args, **kwargs):
-    self._tags, self._transferred = itertools.count(1), ctypes.c_int(0)
+    self._transferred = ctypes.c_int(0)
     self._bulk_buf, self._bulk_mv = alloc_cbuffer(4 << 20)
     self._ctrl_buf, self._ctrl_mv = alloc_cbuffer(0x1000)
 
@@ -87,14 +87,6 @@ class USB3:
     checked(libusb.libusb_bulk_transfer, "bulk IN 0x81 failed")(self.handle, 0x81, self._bulk_buf, length, self._transferred, timeout)
     if self._transferred.value != length: raise RuntimeError(f"bulk IN short read: {self._transferred.value}/{length} bytes")
     return self._bulk_mv[:length]
-
-  # NOTE: keep it for flash.py
-  def send_batch(self, cdbs:list[bytes], odata:list[bytes|None]|None=None):
-    for cdb, data in zip(cdbs, odata or [None] * len(cdbs)):
-      self.bulk_write(struct.pack("<IIIBBB16s", 0x43425355, tag:=next(self._tags), len(data) if data is not None else 0, 0, 0, len(cdb), cdb))
-      if data is not None: self.bulk_write(data)
-      sig, rtag, _, status = struct.unpack("<IIIB", self.bulk_read(13, timeout=2000))
-      assert (sig, rtag, status) == (0x53425355, tag, 0)
 
 class CustomASM24Controller:
   def __init__(self, usb:USB3):
