@@ -385,7 +385,7 @@ class PCIIfaceBase:
 
 class RemoteCmd(enum.IntEnum):
   PROBE,MAP_BAR,MAP_SYSMEM_FD,CFG_READ,CFG_WRITE,RESET,MMIO_READ,MMIO_WRITE,MAP_SYSMEM,SYSMEM_READ,SYSMEM_WRITE,RESIZE_BAR,PING = range(13)
-  LOAD_PROG,EXEC_PROG,UNMAP_SYSMEM,REGION = range(13, 17)
+  LOAD_PROG,EXEC_PROG,UNMAP_SYSMEM = range(13, 16)
 
 REMOTE_REQ, REMOTE_RESP = '<BIIQQQ', '<BQQ' # (cmd, dev, bar, arg0, arg1, arg2) and (status, resp0, resp1)
 
@@ -474,8 +474,6 @@ class RemotePCIDevice(PCIDevice):
   def read_config(self, offset:int, size:int): return self.rpc(RemoteCmd.CFG_READ, offset, size)[0]
   def write_config(self, offset:int, value:int, size:int): self.rpc(RemoteCmd.CFG_WRITE, offset, size, value)
   def resize_bar(self, bar_idx:int): self.rpc(RemoteCmd.RESIZE_BAR, bar=bar_idx)
-  @functools.cache
-  def region(self, idx:int=vfio.VFIO_PCI_CONFIG_REGION_INDEX): return SimpleNamespace(fd=(r:=self.rpc(RemoteCmd.REGION, idx))[0]), r[1] # node's fd
   @functools.cache
   def _bar(self, bar:int) -> tuple[int, int, int]: # paddr, size, the node's address of the whole bar
     paddr, size, data = self.rpc(RemoteCmd.MAP_BAR, bar=bar, readout_size=8)

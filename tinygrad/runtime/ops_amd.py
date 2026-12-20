@@ -15,6 +15,7 @@ from tinygrad.runtime.autogen.am import am, pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import MMIOInterface, AddrSpace
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, USBPCIDevice, MAP_FIXED, MAP_NORESERVE
+from tinygrad.runtime.support.system import RemotePCIDevice
 from tinygrad.runtime.support.am.amdev import AMDev, AMMemoryManager
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
 from tinygrad.runtime.support.usb import USB3, setup_usb_rules, usb_reset
@@ -707,8 +708,8 @@ class KFDIface:
     return inf
   def is_wgp_active(self, xcc, se, sa, wgp) -> bool: return ((self.drm_dev_info.cu_bitmap[se % 4][sa + (se // 4) * 2] >> (2 * wgp)) & 0x3) == 0x3
 
-def am_dev(pci_dev): # a gpu with a node host is booted and driven by am2's programs on the node
-  if getattr(pci_dev, "host", None) is None: return AMDev(pci_dev)
+def am_dev(pci_dev): # a gpu with a node host is booted and driven by am2's programs on the node, v1 remote's from python
+  if getattr(pci_dev, "host", None) is None or isinstance(pci_dev, RemotePCIDevice): return AMDev(pci_dev)
   from extra.am2.amdev import AM2Dev
   return AM2Dev(pci_dev)
 

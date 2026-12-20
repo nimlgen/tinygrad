@@ -49,8 +49,6 @@ def handle(conn, cmd, dev_id, bar, arg0, arg1, arg2):
   elif cmd == RemoteCmd.CFG_WRITE:
     pci_dev.write_config(arg0, arg2, arg1)
     conn.sendall(resp())
-  elif cmd == RemoteCmd.REGION:
-    conn.sendall(resp((r:=pci_dev.region(arg0))[0].fd, r[1]))
   elif cmd == RemoteCmd.RESIZE_BAR:
     pci_dev.resize_bar(bar)
     conn.sendall(resp())
