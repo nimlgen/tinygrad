@@ -339,10 +339,8 @@ class SDCCRenderer(CStyleLanguage): # C for the 8051: int is 16 bits, data is xd
               dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
   extra_matcher = pm_narrow_uint
   string_rewrite = PatternMatcher([
-    (UPat.cvar("c").cast(dtypes.int64), lambda ctx,c: f"({c.val+1}ll-1)" if c.val == dtypes.int64.min else f"{c.val}ll"),
-    (UPat.cvar("c").cast(dtypes.uint64, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ull"),
-    (UPat.cvar("c").cast(dtypes.int32), lambda ctx,c: f"{c.val}l"),
-    (UPat.cvar("c").cast(dtypes.uint32, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ul"),
+    (UPat.cvar("c").cast((dtypes.int32, dtypes.uint32, dtypes.int64, dtypes.uint64), name="x"), lambda ctx,x,c:
+     f"{truncate[x.dtype](c.val)}{'u' * (x.dtype in dtypes.uints)}{'l' * (x.dtype.itemsize // 4)}"),
     # an address is the low 2 bytes of its arg: a cast of the 8 byte value costs sdcc the 8051's little stack
     (UPat(Ops.REFPARAM, src=(UPat(), UPat(Ops.LOAD, name="v")), name="x"), lambda ctx,x,v: f"(({ctx.param_type(x)})*(__xdata unsigned*)&{ctx[v]})"),
     # a table lives in xdata: a local would be on the external stack, and nothing runs the initializers of a loaded program

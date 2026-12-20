@@ -81,11 +81,7 @@ class CustomASM24Controller:
   def __init__(self, usb:USB3, device:str):
     self.usb, self.device = usb, device
 
-    # Custom firmware now boots with PCIe off. Power it on before probing the link.
-    ltssm = self.xfer_read(None, 0xB450, 1)[0]
-    if ltssm != 0x78: self.set_pcie_power(True)
-    ltssm = self.xfer_read(None, 0xB450, 1)[0]
-    if ltssm != 0x78: raise RuntimeError(f"PCIe link not up (LTSSM=0x{ltssm:02X}), custom firmware not ready")
+    if (ltssm:=self.xfer_read(None, 0xB450, 1)[0]) != 0x78: raise RuntimeError(f"PCIe link not up (LTSSM=0x{ltssm:02X}), custom firmware not ready")
     # what its programs link against: the firmware's libc, its code ram is theirs from where the libc ends
     text = b''.join(bytes(self.usb.control(0xF6, off, length=0xFF)) for off in range(0, 1020, 0xFF)).rstrip(b'\0').decode()
     self.exports = {n: int(a, 16) for n, a in (kv.split("=") for kv in text.split())}
@@ -96,8 +92,6 @@ class CustomASM24Controller:
     # its link: its 8051's runs and its gpu's copies, a failed run is the gpu's error
     words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
     self.link = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
-
-  def set_pcie_power(self, enabled:bool, timeout:int=10000): self.usb.control(0xF3, value=int(enabled), timeout=timeout)
 
   # the 8051 runs the programs we link and load into its code ram. the map of its memory is ours
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:

@@ -139,6 +139,7 @@ def am_init(pci_dev:PCIDevice) -> SimpleNamespace:
   psp_free_fw(adev)
   adev.mm.on_range_mapped = lambda: am_run(adev, gmc_flush_tlb)
   adev.is_booting = False
+  if hasattr(pci_dev, "usb"): pci_dev.usb.unload() # the boot's programs go, the 8051's code ram is the runtime's
   pci_dev.reset_lock(False)
   if DEBUG >= 2: print(f"am {adev.devfmt}: boot done")
   return adev
@@ -146,6 +147,7 @@ def am_init(pci_dev:PCIDevice) -> SimpleNamespace:
 def am_fini(adev):
   if DEBUG >= 2: print(f"am {adev.devfmt}: Finalizing")
   ih_interrupt_handler(adev)
+  if hasattr(adev.pci_dev, "usb"): adev.pci_dev.usb.unload() # nothing runs after it: the runtime's programs go too
   am_run(adev, am_fini_hw)
 
 def am_recover(adev, force=False) -> bool:

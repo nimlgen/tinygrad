@@ -43,8 +43,7 @@ class SDCCCompiler(Compiler): # 8051: a relocatable object, the node links it wh
   def compile(self, src:str) -> bytes:
     with tempfile.TemporaryDirectory() as d:
       pathlib.Path(d, "p.c").write_text(src)
-      ret = subprocess.run([*SDCC, "--std-c11", "--opt-code-size", "-c", "p.c", "-o", "p.rel"], cwd=d, capture_output=True)
-      if ret.returncode: raise CompileError(f"sdcc failed:\n{ret.stderr.decode()}")
+      subprocess.check_output([*SDCC, "--std-c11", "--opt-code-size", "-c", "p.c", "-o", "p.rel"], cwd=d, stderr=subprocess.STDOUT)
       return pathlib.Path(d, "p.rel").read_bytes()
 
 class X86Compiler(Compiler):

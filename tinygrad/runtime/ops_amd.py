@@ -790,7 +790,6 @@ class USBIface(PCIIface):
     self.dev, self.pci_dev, self.vram_bar, self.count = dev, USBPCIDevice("AM", *visible[dev_id]), 0, len(visible)
     from extra.am2.amdev import AM2Dev
     self.dev_impl = AM2Dev(self.pci_dev) # the 8051 boots and drives it with am2's programs
-    self.pci_dev.usb.unload() # the boot's programs go, the code ram is the runtime's
     self._compute_props()
 
   @functools.cached_property
