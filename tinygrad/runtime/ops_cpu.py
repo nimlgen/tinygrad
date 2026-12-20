@@ -66,11 +66,7 @@ class NodeProgram(Program['CPUDevice']): # a program of the 8051: a link asking 
   def __init__(self, dev:CPUDevice, obj:TinyELF, links:dict[str, NodeProgram]):
     self.node, self.obj, self.links = dev.remote, obj, links
   @property
-  def fxn(self) -> int:
-    for _ in range(2): # a node short of code memory drops all its programs on a load: they load again
-      gen, links = self.node.gen, tuple((n, p.fxn) for n, p in self.links.items())
-      if gen == self.node.gen and (addr:=self.node.load_prog(self.obj.lib, self.obj.name, links)) is not None: return addr
-    raise RuntimeError(f"{self.obj.name}: the program and the ones it calls do not fit in the code memory of the node")
+  def fxn(self) -> int: return self.node.load_prog(self.obj.lib, self.obj.name, tuple((n, p.fxn) for n, p in self.links.items()))
 
 class CPUDevice(Compiled):
   renderers = [ClangRenderer, CPULLVMRenderer, LVPRenderer, X86Renderer, TCCRenderer, SDCCRenderer]

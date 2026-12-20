@@ -88,7 +88,7 @@ class CustomASM24Controller:
     if ltssm != 0x78: raise RuntimeError(f"PCIe link not up (LTSSM=0x{ltssm:02X}), custom firmware not ready")
     self.bufs, self.code = TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xCE00, base=0x3200, wrap=False)
     self.data = BumpAllocator(0x1C00, base=0x4000, wrap=False) # static values of programs, up to the external stack at 0x5C00
-    self.loaded, self.gen = dict[tuple[bytes, str, tuple[tuple[str, int], ...]], int](), 0 # programs in the code ram, dropped all at once
+    self.loaded = dict[tuple[bytes, str, tuple[tuple[str, int], ...]], int]() # programs in the code ram
     self.cells = dict[tuple[str, int], int]() # the addresses of the buffers of the link on devices, they stay
     # its link: its 8051's runs and its gpu's copies, a failed run is the gpu's error
     words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
@@ -111,7 +111,11 @@ class CustomASM24Controller:
       self.xfer_write(None, cell:=self.cells.setdefault((sym, val), self.bufs.alloc(8)), struct.pack('<Q', val))
     return cell
 
-  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int|None: # linked at the end of its code and data, then loaded
+  def unload(self): # every program goes: the boot's once it is done
+    self.code.ptr, self.data.ptr = 0, 0
+    self.loaded.clear()
+
+  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int: # linked at the end of its code and data, then loaded
     links += tuple((f"L_{s}", self.link_sym(s)) for s in sorted(set(re.findall(r"S _L_(\w+) Ref", lib.decode(errors="ignore")))))
     if (addr:=self.loaded.get(key:=(lib, name, links))) is not None: return addr # programs of the same code load once
     code, data = self.code.base + self.code.ptr, self.data.base + self.data.ptr
@@ -122,11 +126,7 @@ class CustomASM24Controller:
       pathlib.Path(d, "p.rel").write_bytes(lib)
       pathlib.Path(d, "p.lst").touch()
       ret = subprocess.run([*SDCC, "--nostdlib", "-L", str(sdcc_runtime()), "-l", "xstack", *locs, "p.rel"], cwd=d, capture_output=True, text=True)
-      if ret.returncode or "?ASlink" in ret.stdout: # past the end of the code ram or the xram: every program goes, the caller loads them again
-        if code == self.code.base: raise RuntimeError(f"8051 link failed: {ret.stdout}{ret.stderr}")
-        self.code.ptr, self.data.ptr, self.gen = 0, 0, self.gen + 1
-        self.loaded.clear()
-        return None
+      if ret.returncode or "?ASlink" in ret.stdout: raise RuntimeError(f"8051 link of {name} failed: {ret.stdout}{ret.stderr}")
       ihx, sym = (pathlib.Path(d, f"p.{ext}").read_text() for ext in ("ihx", "map"))
 
     # the image from its hex records, loaded 512 bytes a transfer
