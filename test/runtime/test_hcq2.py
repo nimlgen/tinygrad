@@ -72,6 +72,7 @@ class TestHCQ2Schedule(unittest.TestCase):
         self.assertEqual((copies[0].src[2].device, *(c.src[1].device for c in copies)), path)
 
   @unittest.skipIf(Device.DEFAULT == "METAL", "unified memory: METAL copies on the host and maps nothing")
+  @unittest.skipIf(Device.target_for(Device.DEFAULT).interface == "REMOTE", "a gpu on a node maps the node's memory, not this machine's")
   def test_map_cpu_buffer_preserves_contents(self):
     src = Buffer("CPU", 16, preallocate=True)
     data = bytes(range(16))

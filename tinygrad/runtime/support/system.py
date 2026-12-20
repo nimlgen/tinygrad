@@ -1,11 +1,11 @@
 from __future__ import annotations
 import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket
 import fcntl
-from typing import Callable
+from typing import Callable, cast
 from tinygrad.device import BufferStorage, Buffer, BufferSpec, Device, Compiled
-from tinygrad.helpers import round_up, getenv, OSX, temp, pluralize, DEV, to_name
+from tinygrad.helpers import round_up, getenv, OSX, temp, pluralize, DEV, to_name, to_function_name, unwrap
 from tinygrad.dtype import dtypes, AddrSpace as UAddrSpace
-from tinygrad.uop.ops import UOp, Ops, uopfunc
+from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 from tinygrad.codegen.hcq2 import ccall
 from tinygrad.runtime.autogen import libc, vfio
 from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, MMIOInterface, TLSFAllocator, MemoryManager
@@ -239,8 +239,8 @@ class PCIAllocationMeta: mapping:VirtMapping; has_cpu_mapping:bool; hMemory:int=
 
 class PCIIfaceBase:
   @property
-  def host(self) -> str|None: return getattr(self.pci_dev, "host", None)
-  def is_bar_small(self) -> bool: return self.dev_impl.vram.nbytes == (256 << 20)
+  def host(self) -> str|None: return None # the cpu the device is on, when it is not this machine
+  def is_bar_small(self) -> bool: return self.pci_dev.bar_size(self.vram_bar) == (256 << 20)
 
   def __init__(self, dev, dev_id, vendor, devices:tuple[tuple[int, tuple[int, ...]], ...], vram_bar, va_start, va_size,
                dev_impl_t, base_class:int|None=None):
@@ -264,13 +264,13 @@ class PCIIfaceBase:
       return BufferStorage(vaddr, PCIAllocationMeta(mapping, has_cpu_mapping=True, hMemory=paddrs[0]), memview)
 
     mapping = self.dev_impl.mm.valloc(size:=round_up(size, 0x1000), uncached=uncached, contiguous=cpu_access, zero=zero)
-    barview = self.dev_impl.vram.view(mapping.paddrs[0][0], mapping.size) if cpu_access else None
+    barview = self.pci_dev.map_bar(bar=self.vram_bar, off=mapping.paddrs[0][0], size=mapping.size) if cpu_access else None
     return BufferStorage(mapping.va_addr, PCIAllocationMeta(mapping, cpu_access, hMemory=mapping.paddrs[0][0]), barview)
 
   def free(self, storage:BufferStorage):
-    if storage.meta.mapping.aspace is AddrSpace.PHYS: return self.dev_impl.mm.vfree(storage.meta.mapping)
-    if hasattr(self.pci_dev, "vfio_dev"): System.vfio_unmap(storage.meta.hMemory, storage.meta.mapping.size)
-    FileIOInterface.munmap(storage.host.addr, storage.host.nbytes)
+    if storage.meta.mapping.aspace is AddrSpace.PHYS: self.dev_impl.mm.vfree(storage.meta.mapping)
+    elif hasattr(self.pci_dev, "vfio_dev"): System.vfio_unmap(storage.meta.hMemory, storage.meta.mapping.size)
+    if storage.meta.has_cpu_mapping and type(storage.host) is MMIOInterface: FileIOInterface.munmap(storage.host.addr, storage.host.nbytes)
 
   def unmap(self, mapping:BufferStorage):
     self.dev_impl.mm.unmap_range(*mapping.meta[:2])
@@ -295,7 +295,7 @@ class PCIIfaceBase:
       if not self.dev_impl.mm.va_base <= lo < lo + size <= self.dev_impl.mm.va_base + (1 << self.dev_impl.mm.va_bits):
         raise RuntimeError(f"Host address {lo:#x} is outside the GPU virtual address range")
       if self.host is None: System.lock_memory(lo, size)
-      paddrs = [(x, 0x1000) for x in (b.meta if self.host is not None else System.system_paddrs(lo, size))]
+      paddrs = [(x, 0x1000) for x in (host_paddrs(self.host, lo, size) if self.host is not None else System.system_paddrs(lo, size))]
       aspace, snooped, uncached = AddrSpace.SYS, True, True
       if b.options.cpu_access: lo = self.dev_impl.mm.alloc_vaddr(size) # nv semaphores only reach 40 bits
     elif isinstance(ifa:=getattr(Device[b.device], "iface", None), PCIIfaceBase) and ifa.host == self.host:
@@ -327,6 +327,64 @@ def host_run(call:UOp): # a function of a host, run there now
   from tinygrad.engine.realize import run_linear, link_linear
   from tinygrad.codegen.compile import compile_linear
   run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True)), update_stats=False)
+
+# *** linux as programs of a host. python and they share a megabyte of it: two words, a path at byte 16, the bytes of a file at 256
+
+@uopfunc
+def sys_file(mem:UOp, fn) -> UOp: # read or write the file: word 0 is the offset, then what the call gave. word 1 is the size
+  words, fd = mem.bitcast(dtypes.int64), UOp.placeholder((1,), dtypes.int32, addrspace=UAddrSpace.REG)
+  flags = UOp.const(os.O_RDONLY if fn is libc.pread else os.O_WRONLY, dtypes.int32)
+  fd = fd.after(fd.index(0).store(UOp.native("open", dtype=dtypes.int32).call(mem.index(16), flags)))
+  done = ccall(fn, fd.index(0).load(), mem.index(256), words.index(1).load().cast(dtypes.uint64), words.index(0).load())
+  return ccall(libc.close, fd.after(words.index(0).store(done)).index(0).load()).sink()
+
+@uopfunc
+def sys_map(mem:UOp) -> UOp: # open the file for good: word 0 is the size, then its fd. word 1 is where it is mapped
+  words, fd = mem.bitcast(dtypes.int64), UOp.placeholder((1,), dtypes.int32, addrspace=UAddrSpace.REG)
+  fd = fd.after(fd.index(0).store(UOp.native("open", dtype=dtypes.int32).call(mem.index(16), UOp.const(os.O_RDWR | os.O_SYNC, dtypes.int32))))
+  size, prot = words.after(fd).index(0).load().cast(dtypes.uint64), mmap.PROT_READ | mmap.PROT_WRITE
+  addr = ccall(libc.mmap, UOp.const(0, dtypes.uint64), size, prot, mmap.MAP_SHARED, fd.index(0).load(), UOp.const(0, dtypes.int64))
+  mapped = words.index(1).store(addr.cast(dtypes.int64))
+  return words.after(mapped).index(0).store(fd.index(0).load().cast(dtypes.int64)).sink()
+
+def host_sys(host:str, prg, path:str, words:tuple[int, int], data:bytes=b"", **kwargs) -> bytes: # the megabyte once prg ran: 256 bytes and data's
+  if (name:=to_name(host, "sys")) not in Compiled.link_bufs:
+    Compiled.link_bufs[name] = Buffer(host, 1 << 20, options=BufferSpec(nolru=True), preallocate=True)
+  mem, view = UOp.extern((1 << 20,), dtypes.uint8, host, name), unwrap(cast(Buffer, Compiled.link_bufs[name]).host)
+  view[:256 + len(data)] = struct.pack('<2q', *words) + path.encode().ljust(240, b"\0") + data
+  host_run(UOp.sink(prg(mem, **kwargs), arg=KernelInfo("host_" + kwargs.get("name", prg.__name__), optimized=True)).call())
+  return bytes(view[:256 + (0 if data else words[1])])
+
+def host_file(host:str, path:str, data:bytes|int, off:int=0) -> bytes: # write data to a file of the host, or read that many bytes of it
+  if isinstance(data, bytes): return host_sys(host, sys_file, path, (off, len(data)), data, fn=libc.pwrite, name="sys_write")
+  out = host_sys(host, sys_file, path, (off, data), fn=libc.pread, name="sys_read")
+  return out[256:256 + max(struct.unpack_from('<q', out)[0], 0)]
+
+@uopfunc
+def sys_lock(mem:UOp) -> UOp: # the pages of word 1 bytes at word 0 stay where they are
+  return ccall(libc.mlock, *[mem.bitcast(dtypes.uint64).index(i).load() for i in range(2)]).sink()
+
+def host_paddrs(host:str, vaddr:int, size:int) -> list[int]: # where the pages of its memory are, from now on
+  host_sys(host, sys_lock, "", (vaddr, size))
+  chunks = [host_file(host, "/proc/self/pagemap", min(size - i, 1 << 28) // 0x1000 * 8, (vaddr + i) // 0x1000 * 8) for i in range(0, size, 1 << 28)]
+  return [(x & ((1 << 55) - 1)) * 0x1000 for x in array.array('Q', b"".join(chunks))]
+
+def pci_list(host:str, vendor:int, devices:tuple[int, ...]) -> list[str]: # the devices of a host: bus and devfn, then vendor and device
+  rows = [line.split() for line in host_file(host, "/proc/bus/pci/devices", 1 << 19).decode().splitlines()]
+  found = [int(row[0], 16) for row in rows if int(row[1][:4], 16) == vendor and int(row[1][4:], 16) in devices]
+  return [f"0000:{x >> 8:02x}:{(x >> 3) & 0x1f:02x}.{x & 7}" for x in found]
+
+def pci_open(host:str, pcibus:str) -> PCIDev: # sysfs gives a device to its user: no driver on it, no functions next to it, enabled, bars mapped
+  sysfs, name = f"/sys/bus/pci/devices/{pcibus}/", to_function_name(f"{host}_{pcibus}")
+  writes = [("driver/unbind", pcibus), *[(f"../{pcibus[:-1]}{fn}/remove", "1") for fn in range(1, 8)], ("enable", "1")]
+  for path, value in writes: host_file(host, sysfs + path, value.encode())
+  host_file(host, "/proc/sys/vm/compact_unevictable_allowed", b"0") # its locked pages stay where they are
+  rows = [[int(x, 16) for x in line.split()] for line in host_file(host, sysfs + "resource", 4096).decode().splitlines()[:6]]
+  sizes = {i: end - start + 1 for i, (start, end, flags) in enumerate(rows) if flags & 0x200} # memory, not io ports
+  fd, _ = struct.unpack_from('<2q', host_sys(host, sys_map, sysfs + "config", (0, 0)))
+  Compiled.link_bufs[to_name(name, "cfg")] = Buffer(host, 16, options=BufferSpec(nolru=True), initial_value=struct.pack('<2q', fd, 0))
+  bars = {i: (struct.unpack_from('<2q', host_sys(host, sys_map, sysfs + f"resource{i}", (size, 0)))[1], size) for i, size in sizes.items()}
+  return pci_dev(name, UOp.extern((2,), dtypes.int64, host, to_name(name, "cfg")), bars)
 
 @uopfunc
 def pci_cfg(cfg:UOp, fn, off:UOp, val:UOp, size:UOp, out:UOp) -> UOp: # out is the word of the config space, pwrite writes val

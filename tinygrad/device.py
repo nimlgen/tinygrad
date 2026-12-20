@@ -307,7 +307,7 @@ class Node: # a cpu that is not this machine: it runs the programs we load, the 
   load: Callable[[bytes, str, tuple[tuple[str, int], ...]], int] # a program and the addresses of what it calls, gives its address
   unload: Callable[[], None] # every program goes
   alloc: Callable[[int], int]
-  free: Callable[[int, int], None]
+  free: Callable[[int], None]
   read: Callable[[int, int], bytes]
   write: Callable[[int, bytes], None]
 
@@ -321,7 +321,7 @@ class HostAllocator(Allocator):
   def _free(self, storage:BufferStorage, options:BufferSpec):
     if self.dev.node is not None:
       self.dev.synchronize()
-      self.dev.node.free(storage.host.addr, storage.host.nbytes)
+      self.dev.node.free(unwrap(storage.host).addr)
 
   def _view(self, addr:int, size:int) -> MMIOInterface:
     return NodeMMIOInterface(self.dev.node, addr, size) if self.dev.node is not None else MMIOInterface(addr, size, fmt='B')
@@ -394,7 +394,7 @@ class Compiled:
     return Buffer(self.device, 16, options=BufferSpec(host=True, uncached=True, cpu_access=True), initial_value=bytes(16))
 
   @functools.cached_property
-  def error_state(self) -> Buffer: return Buffer(host_of(self.device), 8, options=BufferSpec(nolru=True), preallocate=True)
+  def error_state(self) -> Buffer: return Buffer(host_of(self.device), 8, options=BufferSpec(nolru=True), initial_value=bytes(8))
 
   def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
     timeout = timeout if timeout is not None and self.can_recover else None

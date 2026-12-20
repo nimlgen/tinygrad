@@ -15,6 +15,7 @@ from tinygrad.runtime.autogen.am import am, pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import MMIOInterface, NodeMMIOInterface, AddrSpace
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, MAP_FIXED, MAP_NORESERVE
+from tinygrad.runtime.support.system import PCIDev, PCIAllocationMeta, pci_list, pci_open
 from tinygrad.runtime.support.am.amdev import AMDev, AMMemoryManager
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
 from tinygrad.runtime.support.usb import asm24, asm24_list, asm24_open, setup_usb_rules, usb_reset
@@ -708,10 +709,11 @@ class KFDIface:
   def is_wgp_active(self, xcc, se, sa, wgp) -> bool: return ((self.drm_dev_info.cu_bitmap[se % 4][sa + (se // 4) * 2] >> (2 * wgp)) & 0x3) == 0x3
 
 class PCIIface(PCIIfaceBase):
+  pci_ids = {"gfx1100": (0X744C,), "gfx1102": (0x7480,), "gfx1201": (0x7550, 0x7551), "gfx1200": (0x7590,),
+             "gfx942": (0x74A1, 0x74B5), "gfx950": (0x75A0, 0x75A8, 0x75B0, 0x75B3)}
+
   def __init__(self, dev, dev_id):
-    pci_ids = {"gfx1100": (0X744C,), "gfx1102": (0x7480,), "gfx1201": (0x7550, 0x7551), "gfx1200": (0x7590,),
-               "gfx942": (0x74A1, 0x74B5), "gfx950": (0x75A0, 0x75A8, 0x75B0, 0x75B3)}
-    devs = ((0xffff, pci_ids[arch.split(',')[0]] if (arch:=DEV.target('AMD').arch) else tuple(i for v in pci_ids.values() for i in v)),)
+    devs = ((0xffff, self.pci_ids[arch.split(',')[0]] if (arch:=DEV.target('AMD').arch) else tuple(i for v in self.pci_ids.values() for i in v)),)
     super().__init__(dev, dev_id, vendor=0x1002, devices=devs, vram_bar=0, va_start=AMMemoryManager.va_allocator.base,
                      va_size=AMMemoryManager.va_allocator.size, dev_impl_t=AMDev)
     self._compute_props()
@@ -783,17 +785,37 @@ class USBAllocator(AMDAllocator): # the host program reads another device's memo
   def map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr)
   def _unmap(self, mapping:BufferStorage): pass
 
-class USBIface(PCIIface): # the gpu of a usb controller: its 8051 is its host, am2's programs boot and drive it
-  host = property(lambda self: self.pci_dev.cfg.device)
+class REMOTEIface(PCIIface): # a gpu on a cpu that is not this machine, here the node of REMOTE=host:port: am2's programs boot and drive it there
+  @property
+  def host(self) -> str: return self.pci_dev.cfg.device
+  def is_bar_small(self) -> bool: return self.dev_impl.vram.nbytes == (256 << 20)
 
   def __init__(self, dev, dev_id): # pylint: disable=super-init-not-called
-    if dev_id >= len(visible:=filter_visible_devices(asm24_list(), "AMD")):
-      raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(visible))} available)")
-    self.usb = asm24(visible[dev_id][1])
-    self.dev, self.pci_dev, self.vram_bar, self.count = dev, asm24_open(self.usb), 0, len(visible)
+    self.dev, self.vram_bar, (self.pci_dev, self.count) = dev, 0, self.open(dev_id)
     from extra.am2.amdev import AM2Dev
     self.dev_impl = AM2Dev(self.pci_dev)
     self._compute_props()
+
+  def open(self, dev_id:int) -> tuple[PCIDev, int]:
+    gpus = filter_visible_devices(pci_list(host:=f"CPU:{getenv('REMOTE', '')}", 0x1002, tuple(i for v in self.pci_ids.values() for i in v)), "AMD")
+    if dev_id >= len(gpus): raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(gpus))} available)")
+    return pci_open(host, gpus[dev_id]), len(gpus)
+
+  def alloc(self, size:int, host=False, uncached=False, cpu_access=False, contiguous=False, force_devmem=False, zero=False,
+            **kwargs) -> BufferStorage: # everything, even host-style signals, lives in vram: a view of it is its host's view of the bar
+    size, cpu_access = round_up(size, (2 << 20) if size >= (8 << 20) else 0x1000), cpu_access or host
+    mapping = self.dev_impl.mm.valloc(size, uncached=uncached, contiguous=cpu_access, zero=zero)
+    view = self.dev_impl.vram.view(mapping.paddrs[0][0], mapping.size) if cpu_access else None
+    return BufferStorage(mapping.va_addr, PCIAllocationMeta(mapping, cpu_access, hMemory=mapping.paddrs[0][0]), view)
+
+  def sleep(self, timeout): pass
+
+class USBIface(REMOTEIface): # the gpu of a usb controller: its 8051 is its host
+  def open(self, dev_id:int) -> tuple[PCIDev, int]:
+    if dev_id >= len(visible:=filter_visible_devices(asm24_list(), "AMD")):
+      raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(visible))} available)")
+    self.usb = asm24(visible[dev_id][1])
+    return asm24_open(self.usb), len(visible)
 
   @functools.cached_property
   def ctrl(self) -> Buffer:
@@ -805,13 +827,6 @@ class USBIface(PCIIface): # the gpu of a usb controller: its 8051 is its host, a
     for off, n in ((0x800, 4), (0x5000, 0x80000)): view.view(off, n)[:] = bytes(n) # no stale fence or sentinel
     return Buffer(self.dev.device, 0x85000, options=BufferSpec(external_ptr=vaddr), opaque=BufferStorage(vaddr, host=view))
 
-  def alloc(self, size:int, host=False, uncached=False, cpu_access=False, contiguous=False, force_devmem=False, zero=False,
-            **kwargs) -> BufferStorage:
-    # everything, even host-style signals, lives in vram: gpu writes into the bridge's own memory collide with an armed 0xF2 read stream
-    return super().alloc(size, host=False, uncached=uncached, cpu_access=cpu_access or host, contiguous=contiguous, force_devmem=True, **kwargs)
-
-  def sleep(self, timeout): pass
-
 def _mock(iface, name=None): return type(name or f"MOCK{iface.__name__}", (iface,), {})
 
 class AMDDevice(Compiled):
@@ -820,7 +835,7 @@ class AMDDevice(Compiled):
   sleep_timeout_ms = 200
   max_scratch_psize = 0
 
-  ifaces = [KFDIface, PCIIface, USBIface, _mock(KFDIface, "MOCKIface"), _mock(KFDIface), _mock(PCIIface)]
+  ifaces = [KFDIface, PCIIface, USBIface, REMOTEIface, _mock(KFDIface, "MOCKIface"), _mock(KFDIface), _mock(PCIIface)]
 
   def is_am(self) -> bool: return isinstance(self.iface, (PCIIface,))
 

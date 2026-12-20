@@ -59,8 +59,8 @@ class CapturedJit(Generic[ReturnType]):
     return [(t, *ub) for t in get_parameters(self.ret) if (ub:=t.uop.unbind_all())[1]]
 
   def __call__(self, input_uops:list[UOp], var_vals:dict[str, int]) -> ReturnType:
-    if self._linked is None or self._unloads != Compiled.unloads:
-      self._linked, self._unloads = link_linear(self._linear, [*input_uops, *self._externs]), Compiled.unloads
+    if self._unloads != Compiled.unloads: self._linked = None # the nodes dropped their programs: it links again
+    if self._linked is None: self._linked, self._unloads = link_linear(self._linear, [*input_uops, *self._externs]), Compiled.unloads
     # aliased inputs
     if (aliased:=tuple(u for u in input_uops if u in self._jit_bufs)) not in self._copies:
       if any(u.on_disk() for u in aliased): raise JitError("cannot make an independent copy of a written DISK input")

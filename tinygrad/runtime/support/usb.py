@@ -90,11 +90,11 @@ class ASM24: # the controller: its 8051 runs the programs we link and load into 
   loaded: dict[tuple[bytes, str, tuple[tuple[str, int], ...]], tuple[int, int]] = field(default_factory=dict) # programs in the code ram, their end
   cells: dict[tuple[str, int], int] = field(default_factory=dict) # the addresses of the buffers of the link on devices, they stay
 
-def asm24_read(ctrl:ASM24, at:int, n:int) -> bytes|memoryview: # its xdata is below 64 KB: 0xE4. the gpu's memory at its pcie address: 0xF0, bulk in
+def asm24_read(ctrl:ASM24, at:int, n:int) -> bytes: # its xdata is below 64 KB: 0xE4. the gpu's memory at its pcie address: 0xF0, bulk in
   if at < 0x10000: return b''.join(bytes(ctrl.usb.control(0xE4, at + off, length=min(0xFF, n - off))) for off in range(0, n, 0xFF))
   assert n % 4 == 0 and at % 4 == 0, f"pcie reads are whole dwords, got {at=:#x} {n=}"
   ctrl.usb.control(0xF0, 0x0F20, 2, struct.pack('<QI', at, n // 4), 5000)
-  return ctrl.usb.bulk(length=n, timeout=30000)
+  return bytes(ctrl.usb.bulk(length=n, timeout=30000))
 
 def asm24_write(ctrl:ASM24, at:int, data:bytes): # its xdata: 0xF4, the sram's window 0xF2. the gpu's memory: 0xF0 then bulk out
   if at == 0xf000: # the sram in whole sectors
@@ -156,8 +156,9 @@ def asm24(pcibus:str) -> ASM24: # one handle per controller: its gpu and its 805
 def asm24_unload(ctrl:ASM24): ctrl.loaded, ctrl.data = {}, 0x4000
 
 def asm24_node(ctrl:ASM24) -> Node:
-  load, unload, read, write = (functools.partial(fn, ctrl) for fn in (asm24_load, asm24_unload, asm24_read, asm24_write))
-  return Node(load, unload, ctrl.bufs.alloc, lambda addr, size: ctrl.bufs.free(addr), read, write)
+  load, unload = functools.partial(asm24_load, ctrl), functools.partial(asm24_unload, ctrl)
+  read, write = functools.partial(asm24_read, ctrl), functools.partial(asm24_write, ctrl)
+  return Node(load, unload, ctrl.bufs.alloc, ctrl.bufs.free, read, write)
 
 def asm24_list() -> list[tuple[c.POINTER[libusb.struct_libusb_device], str]]: return USB3.list_devices(0xADD1, 1) + USB3.list_devices(0x3801, 1)
 
