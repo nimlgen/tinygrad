@@ -4,7 +4,7 @@ from collections import defaultdict, Counter
 from tinygrad.renderer import tc, Renderer
 from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, NativeInfo, range_str, axis_letters, promo_dtype
 from tinygrad.helpers import strip_parens, getenv, prod, dedup, to_tuple, Target, IMAGE, FLOAT16, is_image_shape
-from tinygrad.dtype import dtypes, DType, AddrSpace, PyConst, truncate, to_storage_scalar
+from tinygrad.dtype import dtypes, DType, AddrSpace, truncate, to_storage_scalar
 
 base_rewrite = PatternMatcher([
   # local/reg buffers
@@ -359,35 +359,28 @@ class SDCCRenderer(CStyleLanguage): # C for the 8051: int is 16 bits, data is xd
     base, off = x.src[0].buffer_view
     self.syms.add(f"extern __xdata unsigned long long {(sym:=f'L_{base.arg.name}__{to_tuple(x.arg)[0].encode().hex()}')};")
     return f"({sym}+{off}ull)"
-  def render_call(self, x:UOp, body:UOp) -> str: # a call keeps its args: type, rendered value, and its value if it is a constant
-    fn, srcs = body.src[0].arg.function_name, [(p, x.src[p.arg.slot+1]) for p in body.arg.params]
-    consts = [truncate[a.dtype](c.arg) if (c:=a.src[0] if a.op is Ops.CAST else a).op is Ops.CONST else None for _, a in srcs]
-    args = [(self.param_type(p), self[a], v) for (p, a), v in zip(srcs, consts)]
-    self.calls[line:=f"{fn}({', '.join(v for _, v, _ in args)});"] = (fn, args)
+  def render_call(self, x:UOp, body:UOp) -> str: # a call of only constants keeps its function, param types and args for a table
+    fn, args = body.src[0].arg.function_name, [x.src[p.arg.slot+1] for p in body.arg.params]
+    line = f"{fn}({', '.join(self[a] for a in args)});"
+    if all((a.src[0] if a.op is Ops.CAST else a).op is Ops.CONST for a in args):
+      self.calls[line] = (fn, [self.param_type(p) for p in body.arg.params], [self[a] for a in args])
     return line
   def _render(self, uops:list[UOp]):
-    # calls in a row to one function that differ only in constants are a loop over a table of them in code memory
-    self.calls: dict[str, tuple[str, list[tuple[str, str, PyConst|None]]]] = {}
+    # calls in a row to one function with only constants are a loop over a table of them in code memory
+    self.calls: dict[str, tuple[str, list[str], list[str]]] = {}
     self.syms: set[str] = set()
     name, kernel, bufs = super()._render(uops)
-    def key(i:int, line:str): # the function and the args that are not constants
-      if (call:=self.calls.get(line.strip())) is None: return i
-      return (line[:len(line) - len(line.lstrip())], call[0], tuple(t if const is not None else v for t, v, const in call[1]))
+    def run_of(line:str): return (line[:len(line) - len(line.lstrip())], self.calls[line.strip()][0]) if line.strip() in self.calls else None
     out: list[str] = []
-    for _, grp in itertools.groupby(enumerate(kernel), key=lambda il: key(*il)):
-      lines = [line for _, line in grp]
-      rows = [self.calls[line.strip()][1] for line in lines] if len(lines) >= 3 else []
-      if not (cols:=[j for j in range(len(rows[0])) if len({r[j][1] for r in rows}) > 1]) if rows else True:
+    for key, grp in itertools.groupby(kernel, key=run_of):
+      lines = list(grp)
+      if key is None or len(lines) < 3:
         out += lines
         continue
-      fn, ind, t = self.calls[lines[0].strip()][0], lines[0][:len(lines[0]) - len(lines[0].lstrip())], f"tbl{len(out)}"
-      table = ", ".join("{" + ", ".join(r[j][1] for j in cols) + "}" for r in rows)
-      args = ", ".join(f"{t}[i].a{j}" if j in cols else v for j, (_, v, _) in enumerate(rows[0]))
-      # a column is the smallest type of its values: the call widens them to the param
-      narrow = [dtypes.uint8, dtypes.int8, dtypes.uint16, dtypes.int16, dtypes.uint32, dtypes.int32]
-      types = {j: next((self.render_dtype(d) for d in narrow if all(d.min <= r[j][2] <= d.max for r in rows)), rows[0][j][0]) for j in cols}
-      out.append(f"{ind}{{ static __code const struct {{ {''.join(f'{types[j]} a{j}; ' for j in cols)}}} {t}[] = {{{table}}};\n"
-                 f"{ind}  for (unsigned int i = 0; i < {len(rows)}; i++) {fn}({args}); }}")
+      (ind, fn), types = key, self.calls[lines[0].strip()][1]
+      rows = ", ".join("{" + ", ".join(self.calls[line.strip()][2]) + "}" for line in lines)
+      out.append(f"{ind}{{ static __code const struct {{ {''.join(f'{t} a{j}; ' for j, t in enumerate(types))}}} tbl[] = {{{rows}}};\n"
+                 f"{ind}  for (unsigned int i = 0; i < {len(lines)}; i++) {fn}({', '.join(f'tbl[i].a{j}' for j in range(len(types)))}); }}")
     return name, out, bufs
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     return super().render_kernel(function_name, kernel, bufs, uops, sorted(self.syms) + (prefix or []))
