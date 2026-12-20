@@ -185,7 +185,7 @@ def asm24_list() -> list[tuple[c.POINTER[libusb.struct_libusb_device], str]]: re
 
 class ASM24Node: # the controller's 8051 runs the programs we link and load into its code ram. the map of its memory is ours
   def __init__(self, pcibus:str):
-    self.usb, self.bufs, self.code = asm24(pcibus), TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xD000, base=0x3000, wrap=False)
+    self.usb, self.bufs, self.code = asm24(pcibus), TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xCE00, base=0x3200, wrap=False)
     self.data = BumpAllocator(0x1C00, base=0x4000, wrap=False) # static values of programs, up to the external stack at 0x5C00
     self.loaded, self.gen = dict[tuple[bytes, str, tuple[tuple[str, int], ...]], int](), 0 # programs in the code ram, dropped all at once
     Compiled.link_bufs[to_name(f"CPU:{pcibus}", "usb_host")] = asm24_link(pcibus)
