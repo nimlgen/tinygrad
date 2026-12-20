@@ -76,7 +76,7 @@ def prp_table(dev:NVMEDev, pages:list[int]) -> tuple[MMIOInterface, list[int]]:
 class PCIIface(PCIIfaceBase):
   def __init__(self, dev:NVMEDevice, index:int):
     # make sure the drive isn't mounted or used by md/lvm
-    pcibus = filter_visible_devices(System.list_devices(*NVME_IDS), "NVME")[index][1]
+    pcibus = filter_visible_devices(System.pci_scan_bus(*NVME_IDS), "NVME")[index]
     mounted = {line.split()[0] for line in pathlib.Path("/proc/mounts").read_text().splitlines()}
     for b in [b for b in glob.glob("/sys/class/block/*") if f"/{pcibus}/" in os.path.realpath(b)]:
       assert f"/dev/{os.path.basename(b)}" not in mounted and not os.listdir(f"{b}/holders"), f"{dev.device} ({pcibus}) is in use by the system: {b}"

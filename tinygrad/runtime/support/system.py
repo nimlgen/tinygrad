@@ -140,13 +140,10 @@ class _System:
     return sorted([val for vndr, device, val in all_devs if vndr == vendor and any((device & mask) in devlist for mask, devlist in devices)])
 
   @functools.cache
-  def list_devices(self, vendor:int, devices:tuple[tuple[int, tuple[int, ...]], ...], base_class:int|None=None):
-    return [(PCIDevice, x) for x in System.pci_scan_bus(vendor, devices, base_class)]
-
   def pci_probe_device(self, device:str, dev_id:int, vendor:int, devices:tuple[tuple[int, tuple[int, ...]], ...], base_class:int|None=None):
-    try: cl, pcibus = (ds:=filter_visible_devices(self.list_devices(vendor, devices, base_class), device))[dev_id]
+    try: pcibus = (ds:=filter_visible_devices(self.pci_scan_bus(vendor, devices, base_class), device))[dev_id]
     except IndexError: raise RuntimeError(f"{device}:{dev_id} does not exist ({pluralize('device', len(ds))} available)")
-    return cl(device[:2], pcibus)
+    return PCIDevice(device[:2], pcibus)
 
   def flock_acquire(self, name:str) -> int:
     os.umask(0) # Set umask to 0 to allow creating files with 0666 permissions
@@ -248,7 +245,7 @@ class PCIIfaceBase:
     if self.host is None: System.reserve_va(va_start, va_size)
     with contextlib.suppress(Exception): self.pci_dev.resize_bar(vram_bar)
     self.dev_impl = dev_impl_t(self.pci_dev)
-    self.dev, self.vram_bar, self.count = dev, vram_bar, len(filter_visible_devices(System.list_devices(vendor, devices, base_class), dn))
+    self.dev, self.vram_bar, self.count = dev, vram_bar, len(filter_visible_devices(System.pci_scan_bus(vendor, devices, base_class), dn))
 
   def alloc(self, size:int, host=False, uncached=False, cpu_access=False, contiguous=False, force_devmem=False, zero=False,
             **kwargs) -> BufferStorage:

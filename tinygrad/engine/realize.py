@@ -77,7 +77,7 @@ def get_runtime(device:str, ast:UOp, cache=True):
 
 def free_runtimes(): # like the buffers of a full device: the programs of the nodes go, and what was linked with them links again
   for key in [k for k in runtime_cache if Device[k[1]].node is not None]: del runtime_cache[key]
-  for dev in Device._opened_devices: unwrap(Device[dev].node).unload() if Device[dev].node is not None else None
+  for node in {n for d in Device._opened_devices if (n:=Device[d].node) is not None}: node.unload()
   Compiled.unloads += 1
 
 # **************** run linear ****************

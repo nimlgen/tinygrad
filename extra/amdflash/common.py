@@ -22,7 +22,7 @@ def open_gpu(index: int = 0, transport: str = 'auto') -> PCIDevice:
   candidates = []
   if transport in ('auto', 'usb'): candidates += [(usb_gpu, bus) for _, bus in asm24_list()]
   if transport in ('auto', 'pci'):
-    candidates += System.list_devices(0x1002, NAVI31_DEVICES)
+    candidates += [(PCIDevice, bus) for bus in System.pci_scan_bus(0x1002, NAVI31_DEVICES)]
   if not candidates: raise RuntimeError(f"no supported {transport} AMD GPU found")
   if not 0 <= index < len(candidates): raise RuntimeError(f"device index {index} out of range (found {len(candidates)})")
   cls, descriptor = candidates[index]

@@ -45,10 +45,8 @@ class BNXTAllocator(Allocator):
 
 @functools.cache
 def rdma_nic_for(dev, anchor) -> RDMADevice|None:
-  def node(s:str) -> str: return ":".join(s.split(":")[:3]) if s.startswith("remote:") else ""
   def bus(s:str) -> int: return int(re.findall(r":([0-9a-f]{2}):[0-9a-f]{2}\.[0-7]", s)[-1], 16)
-  gpu = dev.iface.pci_dev.pcibus
-  try: nics = [(i, n) for i, (_, n) in enumerate(filter_visible_devices(System.list_devices(*BNXT_IDS), "RDMA")) if node(n) == node(gpu)]
+  try: nics = list(enumerate(filter_visible_devices(System.pci_scan_bus(*BNXT_IDS), "RDMA")))
   except RuntimeError: return None # no pcie on this machine
 
   # the closest nic to the anchor on dev's node
