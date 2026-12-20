@@ -394,30 +394,20 @@ def usb_copy_rewriter(s:UOp, host_sides:list[Callable[[UOp], UOp]]) -> UOp|None:
 
   # host side, after the 8051's program
   def host_side(dep:UOp) -> UOp:
-    link = usb_link(dev).after(dep)
-    done = UOp.native("usb_begin").call(link, usb_fence(dev), link.index(2).load())
+    link, fence = usb_link(dev).after(dep), usb_fence(dev).getaddr("CPU")
+    done = usb_begin(link, fence, link.index(2).load())
     for cin, run, table, k in runs:
-      if run: done = UOp.native("usb_drain").call(link.after(done), usb_fence(dev), UOp.const(run + 1, dtypes.uint64)) # a run uses both halves
+      if run: done = usb_drain(link.after(done), fence, UOp.const(run + 1, dtypes.uint64)) # a run uses both halves
       live = UOp.range(link.after(done).index(5).load().eq(0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int) # no trips once failed
       loop, at = UOp.loop(next(UOp.unique_num), link, live), usb_stack(dtypes.int, 0)
-      i, word = at.after(loop).index(0).load(), usb_fence(dev) if cin else usb_go(dev)
-      sent = UOp.native("usb_send" if cin else "usb_recv").call(link.after(loop), table, i, UOp.const(run, dtypes.int), word)
+      i, word = at.after(loop).index(0).load(), fence if cin else usb_go(dev).getaddr("CPU")
+      sent = (usb_send if cin else usb_recv)(link.after(loop), table, i, UOp.const(run, dtypes.int), word, usb_stage(dev))
       done = at.after(sent).index(0).store(i + 1).backedge(loop, (i + 1 < k) & link.after(sent).index(5).load().eq(0)).end(live)
     return link.after(done).index(2).store(UOp.const(n, dtypes.uint64))
   host_sides.append(host_side)
   return s
 
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), usb_copy)]) + Compiled.pm_prep
-Compiled.pm_lower += PatternMatcher([ # the usb host calls get their bodies
-  (UPat(Ops.CALL, src=(UPat.native("usb_begin"), UPat.var("link"), UPat.var("fence"), UPat.var("prev"))),
-   lambda link, fence, prev: usb_begin(link, fence.getaddr("CPU"), prev)),
-  (UPat(Ops.CALL, src=(UPat.native("usb_drain"), UPat.var("link"), UPat.var("fence"), UPat.var("need"))),
-   lambda link, fence, need: usb_drain(link, fence.getaddr("CPU"), need)),
-  (UPat(Ops.CALL, src=(UPat.native("usb_send"), UPat.var("link"), UPat.var("table"), UPat.var("i"), UPat.var("run"), UPat.var("fence"))),
-   lambda link, table, i, run, fence: usb_send(link, table, i, run, fence.getaddr("CPU"), usb_stage(fence.device))),
-  (UPat(Ops.CALL, src=(UPat.native("usb_recv"), UPat.var("link"), UPat.var("table"), UPat.var("i"), UPat.var("run"), UPat.var("go"))),
-   lambda link, table, i, run, go: usb_recv(link, table, i, run, go.getaddr("CPU"), usb_stage(go.device))),
-])
 
 # *****************
 # 6. the 8051: a host of the gpu. the cpu loads its programs and runs them with 0xF5, they reach the gpu with the tlp engine
@@ -513,14 +503,12 @@ def asm24_submit(s:UOp, q:UOp) -> UOp|None: # a batch on the 8051 is its program
 
   # 0xF5 runs it on the 8051
   fxn, req = UOp(Ops.GETADDR, src=(prg,), arg=q.device), patch(req.after(*link_patches), args, bytes(size))
-  done = UOp.native("asm24_exec").call(usb_link(q.device), fxn, req, UOp.const(size, dtypes.int))
+  done = usb_ctrl(usb_link(q.device), 0x40, 0xF5, fxn, 0, req.index(0), size, 30000) # it acks once the program is done
   for host_side in host_sides: done = host_side(done)
   return done.sink()
 
 Compiled.pm_encode = PatternMatcher([(UPat.sink(arg=KernelInfo("cpu_compute_submit")).call(UPat(name="q"), name="s"), asm24_submit)]) \
   + Compiled.pm_encode
-Compiled.pm_lower += PatternMatcher([(UPat(Ops.CALL, src=(UPat.native("asm24_exec"), UPat.var("link"), UPat.var("fxn"), UPat.var("req"),
-  UPat.var("n"))), lambda link, fxn, req, n: usb_ctrl(link, 0x40, 0xF5, fxn, 0, req.index(0), n, 30000))]) # it acks once the program is done
 
 # *****************
 # 7. bufferize
