@@ -7,10 +7,10 @@ from tinygrad.runtime.support.system import FileIOInterface, System
 from tinygrad.runtime.autogen import libc
 from test.mockgpu.nv.nvdriver import NVDriver
 from test.mockgpu.amd.amddriver import AMDDriver
-from test.mockgpu.am.amdriver import AMDriver, AMUSBDriver
+from test.mockgpu.am.amdriver import AMDriver
 start = time.perf_counter()
 
-drivers = [cls() for t in DEV.value if (cls:={"MOCKPCI+AMD": AMDriver, "MOCKKFD+AMD": AMDDriver, "MOCK+AMD": AMDDriver, "MOCKUSB+AMD": AMUSBDriver,
+drivers = [cls() for t in DEV.value if (cls:={"MOCKPCI+AMD": AMDriver, "MOCKKFD+AMD": AMDDriver, "MOCK+AMD": AMDDriver,
                                               "MOCK+NV": NVDriver}.get(f"{t.interface}+{t.device}"))]
 tracked_fds: dict[int, typing.Any] = {}
 
@@ -38,10 +38,6 @@ def hook_doorbells(s:UOp) -> UOp|None:
                 for b in c.src[1:] if b.op is Ops.EXTERN and "doorbell" in str(b.arg.name) and (d:=to_tuple(b.device)[0]).split(":")[0] in mocked)
   return None if all(h in s.src for h in hooks) else s.replace(src=tuple(dedup(s.src + hooks)))
 Compiled.pm_lower += PatternMatcher([(UPat(Ops.SINK, name="s"), hook_doorbells)])
-
-if any(t.interface == "MOCKUSB" for t in DEV.value):
-  from tinygrad.runtime.support.usb import usb_copy
-  Compiled.pm_prep = PatternMatcher([(p, f) for p, f in Compiled.pm_prep.patterns if f is not usb_copy])
 
 @mock_callback
 def mockgpu_progress(_:int): # compiled spin loops wait on the gpus, which run only when called

@@ -449,11 +449,10 @@ pm_lower_calls = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat((Ops.SINK, Ops.PROGRAM), name="b"),), allow_any_len=True, name="call"), lower_call),
 ])
 
-def pack_args(sink:UOp, params:tuple[UOp, ...], addr_arg=dtypes.uint64) -> UOp:
+def pack_args(sink:UOp, params:tuple[UOp, ...]) -> UOp:
   sig = TinyELF.iter_sig(tuple((None, p.addrspace, p.dtype, ()) for p in params))
   args = UOp.param(0, dtypes.uint8, len(params) * 8, name="args")
-  words = [(off, dt if p.addrspace is AddrSpace.ALU else addr_arg) for (off, dt), p in zip(sig, params)]
-  loads = [args.bitcast(dt).index(UOp.cconst(off // dt.itemsize, dtypes.int)).load() for off, dt in words]
+  loads = [args.bitcast(dt).index(UOp.cconst(off // dt.itemsize, dtypes.int)).load() for off, dt in sig]
   reads = {p: v if p.addrspace is AddrSpace.ALU else UOp(Ops.REFPARAM, src=(p.src[0], v), arg=p.arg) for p, v in zip(params, loads)}
   return sink.substitute(reads, name="pack args")
 
@@ -517,7 +516,7 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
     prog_info = ProgramInfo.from_sink(full_sink, renderer.target)
     if full_sink.arg.estimates is None:
       full_sink = full_sink.replace(arg=replace(full_sink.arg, estimates=Estimates.from_uops(tuple(linearize(full_sink)), ignore_indexing=True)))
-    if renderer.packed_args and full_sink.arg.kernel: full_sink = pack_args(full_sink, prog_info.params, renderer.addr_arg)
+    if renderer.packed_args and full_sink.arg.kernel: full_sink = pack_args(full_sink, prog_info.params)
     # instruction selection
     if isinstance(renderer, ISARenderer):
       slots = itertools.count(min([0]+[u.arg.slot for u in full_sink.toposort() if u.op is Ops.BUFFER])-1, -1)

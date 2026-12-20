@@ -1,11 +1,11 @@
 from __future__ import annotations
-import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools, json
+import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools
 import fcntl
 from types import SimpleNamespace
 from tinygrad.device import BufferStorage, Buffer, Device
 from tinygrad.helpers import round_up, getenv, OSX, temp, DEBUG, pluralize, DEV
 from tinygrad.runtime.autogen import libc, pci, vfio
-from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, BumpAllocator, MMIOInterface, TLSFAllocator, MemoryManager
+from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, MMIOInterface, TLSFAllocator, MemoryManager
 from tinygrad.runtime.support.usb import CustomASM24Controller, USBMMIOInterface, asm24
 
 def filter_visible_devices(devs, device):
@@ -287,16 +287,13 @@ class USBPCIDevice(PCIDevice):
   def __init__(self, devpref:str, dev, pcibus):
     self.pcibus = pcibus
     self.lock_fd = System.flock_acquire(f"{devpref.lower()}_{pcibus.lower()}.lock")
-    self.usb, self.host = asm24(pcibus), f"CPU:{pcibus}" if getenv("USB8051") else None # the controller's 8051 can be the gpu's host
+    self.usb, self.host = asm24(pcibus), f"CPU:{pcibus}" # the controller's 8051 is the gpu's host
     if DEBUG >= 1: print(f"am {self.pcibus}: product string: {self.usb.usb.product!r}")
     self.usb.cfg_writes = []
     self._bar_info = System.pci_setup_usb_bars(self.usb, gpu_bus=4, mem_base=0x10000000, pref_mem_base=(32 << 30))
     self.cfg_setup = [(((bus - 4) << 24) + off, val, size) for bus, off, val, size in self.usb.cfg_writes] # at the gpu's config, bus 4
-    self.sram = BumpAllocator(size=0x80000, wrap=False) # asm24 controller sram
 
   def dma_view(self, ctrl_addr, size): return USBMMIOInterface(self.usb, ctrl_addr, size, fmt='B', pcimem=False)
-  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
-    return self.dma_view(0xf000 + (off:=self.sram.alloc(size)), size), [0x200000 + off]
 
   def read_config(self, offset:int, size:int): return self.usb.pcie_cfg_req(offset, bus=4, dev=0, fn=0, size=size)
   def write_config(self, offset:int, value:int, size:int): self.usb.pcie_cfg_req(offset, bus=4, dev=0, fn=0, value=value, size=size)
@@ -456,10 +453,6 @@ class RemotePCIDevice(PCIDevice):
     self.sock, self.pcibus, self.dev_id, self.irq_poller = sock, pcibus, int(pcibus.split(':')[-1]), None
     self.host = "CPU:%s:%d" % sock.getpeername()[:2]
 
-  gen = 0 # the node keeps every program it loads
-  @functools.cache
-  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int:
-    return self.rpc(RemoteCmd.LOAD_PROG, len(lib), len(ids:=json.dumps(dict(links)).encode()), payload=lib + ids)[0]
   def rpc(self, cmd:RemoteCmd, *args:int, bar:int=0, payload:bytes|memoryview=b'', readout_size:int=0) -> tuple[int, int, bytes]:
     return RemotePCIDevice._rpc(self.sock, cmd, *args, dev=self.dev_id, bar=bar, payload=payload, readout_size=readout_size)
 

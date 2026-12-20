@@ -15,7 +15,6 @@ from tinygrad.runtime.autogen.am import am, pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import MMIOInterface, AddrSpace
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, USBPCIDevice, MAP_FIXED, MAP_NORESERVE
-from tinygrad.runtime.support.system import RemotePCIDevice
 from tinygrad.runtime.support.am.amdev import AMDev, AMMemoryManager
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
 from tinygrad.runtime.support.usb import USB3, setup_usb_rules, usb_reset
@@ -708,18 +707,13 @@ class KFDIface:
     return inf
   def is_wgp_active(self, xcc, se, sa, wgp) -> bool: return ((self.drm_dev_info.cu_bitmap[se % 4][sa + (se // 4) * 2] >> (2 * wgp)) & 0x3) == 0x3
 
-def am_dev(pci_dev): # a gpu with a node host is booted and driven by am2's programs on the node, v1 remote's from python
-  if getattr(pci_dev, "host", None) is None or isinstance(pci_dev, RemotePCIDevice): return AMDev(pci_dev)
-  from extra.am2.amdev import AM2Dev
-  return AM2Dev(pci_dev)
-
 class PCIIface(PCIIfaceBase):
   def __init__(self, dev, dev_id):
     pci_ids = {"gfx1100": (0X744C,), "gfx1102": (0x7480,), "gfx1201": (0x7550, 0x7551), "gfx1200": (0x7590,),
                "gfx942": (0x74A1, 0x74B5), "gfx950": (0x75A0, 0x75A8, 0x75B0, 0x75B3)}
     devs = ((0xffff, pci_ids[arch.split(',')[0]] if (arch:=DEV.target('AMD').arch) else tuple(i for v in pci_ids.values() for i in v)),)
     super().__init__(dev, dev_id, vendor=0x1002, devices=devs, vram_bar=0, va_start=AMMemoryManager.va_allocator.base,
-                     va_size=AMMemoryManager.va_allocator.size, dev_impl_t=am_dev)
+                     va_size=AMMemoryManager.va_allocator.size, dev_impl_t=AMDev)
     self._compute_props()
 
   def p2p_paddrs(self, paddrs:list[tuple[int,int]]) -> tuple[list[tuple[int,int]], AddrSpace]:
@@ -794,7 +788,8 @@ class USBIface(PCIIface):
     if dev_id >= len(visible:=filter_visible_devices(USB3.list_devices(0xADD1, 0x0001) + USB3.list_devices(0x3801, 0x0001), "AMD")):
       raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(visible))} available)")
     self.dev, self.pci_dev, self.vram_bar, self.count = dev, USBPCIDevice("AM", *visible[dev_id]), 0, len(visible)
-    self.dev_impl = am_dev(self.pci_dev)
+    from extra.am2.amdev import AM2Dev
+    self.dev_impl = AM2Dev(self.pci_dev) # the 8051 boots and drives it with am2's programs
     self._compute_props()
 
   @functools.cached_property
@@ -822,7 +817,7 @@ class AMDDevice(Compiled):
   sleep_timeout_ms = 200
   max_scratch_psize = 0
 
-  ifaces = [KFDIface, PCIIface, USBIface, _mock(KFDIface, "MOCKIface"), _mock(KFDIface), _mock(PCIIface), _mock(USBIface)]
+  ifaces = [KFDIface, PCIIface, USBIface, _mock(KFDIface, "MOCKIface"), _mock(KFDIface), _mock(PCIIface)]
 
   def is_am(self) -> bool: return isinstance(self.iface, (PCIIface,))
 

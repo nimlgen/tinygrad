@@ -1,7 +1,7 @@
 import ctypes, struct, time, functools, itertools, subprocess, tempfile, pathlib, re
 from typing import cast, Callable
 from tinygrad.runtime.autogen import libusb, libc
-from tinygrad.helpers import DEBUG, DEV, to_mv, round_up, ceildiv, to_tuple, unwrap
+from tinygrad.helpers import DEBUG, to_mv, round_up, ceildiv, to_tuple, unwrap
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import AxisType, KernelInfo, UOp, UPat, Ops, PatternMatcher, uopfunc, graph_rewrite
 from tinygrad.device import Buffer, BufferSpec, Compiled, Device, is_iface_usb, host_of
@@ -255,12 +255,11 @@ class ASM24Node: # the controller's 8051 runs the programs we link and load into
 
 HALF, CHUNK, SLOT, STREAM = 0x40000, 0x40000 - 512, 0x4000, 1 << 20 # sram half, payload, slot, stream
 SCRATCH, CLOCK = 0x5DE0, 0x5DF8 # in the 8051's xdata below a program's args at 0x5E00: tlp address, data, read at +0, +8, +16; its ms clock
-HOST_SIZE = 64 + 2 * HALF + STREAM # link, staging, zeros
+HOST_SIZE = 64 + 2 * HALF # link, staging
 
 def usb_host(dev:str) -> UOp: return UOp.extern((HOST_SIZE,), dtypes.uint8, host_of(), to_name(dev, "usb_host"))
 def usb_link(dev:str) -> UOp: return usb_host(dev)[:48].bitcast(dtypes.uint64) # handle, context, prev chunks, two transfers, error state
 def usb_stage(dev:str) -> UOp: return usb_host(dev)[64:64 + 2 * HALF]
-def usb_zeros(dev:str) -> UOp: return usb_host(dev)[64 + 2 * HALF:]
 
 def usb_go(dev:str) -> UOp: return UOp.extern((1,), dtypes.uint32, dev, "usb_go") # chunk + 1: read armed
 
@@ -286,26 +285,6 @@ def usb_bulk(link:UOp, ep:int, data:UOp, n:UOp|int, timeout:int=1000) -> UOp: # 
 def usb_poke(link:UOp, addr:UOp, val:UOp) -> UOp: # 0xF0 mode 0: a dword
   return usb_ctrl(link, 0x40, 0xF0, 0x60 | 0x0F00, 0, usb_stack(dtypes.uint64, addr, val.cast(dtypes.uint64)).index(0), 12, 5000).sink()
 
-@uopfunc
-def usb_stream(link:UOp, addr:UOp, data:UOp, n:UOp, write:bool, fill:bool=False) -> UOp: # 0xF0 mode 1/2: header, then bulk per STREAM
-  live = UOp.range((link.index(5).load().eq(0) & (n > 0)).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int) # no trips once failed
-  loop, at = UOp.loop(next(UOp.unique_num), link, live), usb_stack(dtypes.int, 0)
-  off = at.after(loop).index(0).load()
-  cnt = (n - off).minimum(STREAM)
-  header = usb_ctrl(link.after(loop), 0x40, 0xF0, (0x60 if write else 0x20) | 0x0F00, 1 if write else 2,
-                    usb_stack(dtypes.uint64, addr + off.cast(dtypes.uint64), cnt // 4).index(0), 12, 5000)
-  sent = usb_bulk(link.after(header), 0x02 if write else 0x81, data.index(0 if fill else off // data.dtype.itemsize), cnt)
-  return at.after(sent).index(0).store(off + STREAM).backedge(loop, (off + STREAM < n) & link.after(sent).index(5).load().eq(0)).end(live).sink()
-
-def usb_poke_word(link:UOp, addr:UOp, val:UOp) -> UOp:
-  low = usb_poke(link, addr, val.cast(dtypes.uint32))
-  return usb_poke(link.after(low), addr + 4, (val >> 32).cast(dtypes.uint32)) if val.dtype.itemsize == 8 else low
-
-@uopfunc
-def usb_patch(link:UOp, addr:UOp, val:UOp, slot:UOp) -> UOp: # poke only on change
-  changed = UOp.range(slot.index(0).load().ne(val).cast(dtypes.int).after(link), next(UOp.unique_num), dtype=dtypes.int)
-  return slot.after(usb_poke_word(link.after(changed), addr, val).end(changed)).index(0).store(val).sink()
-
 # *****************
 # 3. lower
 
@@ -315,28 +294,6 @@ def is_remote(b:UOp) -> bool:
 def usb_addr(b:UOp, idx:UOp, dt:DType) -> UOp: return b.getaddr("CPU") + (idx * dt.itemsize).cast(dtypes.uint64) # byte address of b[idx]
 def usb_deps(b:UOp) -> tuple[UOp, ...]: # deps through views
   return (b.src[1:] if b.op is Ops.AFTER else ()) + (usb_deps(b.src[0]) if b.op in (Ops.BITCAST, Ops.SHRINK, Ops.AFTER) else ())
-def usb_memcpy(dst:UOp, src:UOp, n:UOp, fill:bool=False) -> UOp|None:
-  if not is_remote(b:=dst.src[0]): return None
-  link = usb_link(b.device).after(*usb_deps(b), *usb_deps(src.src[0]))
-  return usb_stream(link, usb_addr(b, dst.src[1], b.dtype), src, n.cast(dtypes.int), True, fill)
-
-def usb_store(b:UOp, idx:UOp, v:UOp) -> UOp: # kernargs: poke on change
-  if idx.op is Ops.STACK: # word by word
-    stored = usb_store(b, idx.src[0], v.src[0])
-    for i, w in zip(idx.src[1:], v.src[1:]): stored = usb_store(b.after(stored), i, w)
-    return stored
-  link, addr = usb_link(b.device).after(*usb_deps(b)), usb_addr(b, idx, v.dtype)
-  v = v.bitcast({d.itemsize: d for d in dtypes.uints}[v.dtype.itemsize]) # bitcast to uint raw bits
-  if str(b.storage_base.arg.name).startswith("kernargs"):
-    cache = UOp.alloc((int(idx.vmax - idx.vmin) + 1,), v.dtype, device=host_of(), name="usb_arg_cache")
-    return usb_patch(link, addr, v, patch(cache, [], bytes(v.dtype.itemsize * cache.max_numel())).index(idx - idx.vmin))
-  return usb_poke_word(link, addr, v)
-
-def usb_load(b:UOp, idx:UOp, ld:UOp) -> UOp: # all ones once the link failed, like a dead pcie device, so polls end
-  link, slot, n = usb_link(b.device).after(*usb_deps(b)), usb_stack(ld.dtype), UOp.const(ld.dtype.itemsize, dtypes.int)
-  read = usb_stream(link, usb_addr(b, idx, ld.dtype), slot.index(0), n, False)
-  return link.after(read).index(5).load().ne(0).where(UOp.const(ld.dtype.max, ld.dtype), slot.after(read).index(0).load())
-
 # *****************
 # 4. copies
 
@@ -449,10 +406,9 @@ def usb_copy(dst:UOp, src:UOp) -> UOp|None:
   return usb_copy_kernel(dev, cin).call(vram.bitcast(dtypes.uint8), sram:=usb_sram(dev), sram.bitcast(dtypes.uint32) if cin else usb_go(dev),
     usb_cq(dev), usb_fence(dev), UOp.const(host.nbytes(), dtypes.uint64), zero:=UOp.const(0, dtypes.uint64), zero, host)
 
-def usb_copy_rewriter(s:UOp, host_sides:list[Callable[[UOp], UOp]]|None=None) -> UOp|None:
+def usb_copy_rewriter(s:UOp, host_sides:list[Callable[[UOp], UOp]]) -> UOp|None:
   call, lin = s.without_after, s.without_after.body
   if not is_iface_usb(dev:=call.src[1].device) or not (copies:=[c for c in lin.src if is_staged(c, dev)]): return None
-  if host_sides is None and is_node(host_of(dev)): return None # the 8051 submits it, the cpu moves the bytes after
 
   # a run: one direction, one table
   runs, nums, n = list[tuple[bool, int, UOp, int]](), list[tuple[int, int]](), 0
@@ -465,7 +421,7 @@ def usb_copy_rewriter(s:UOp, host_sides:list[Callable[[UOp], UOp]]|None=None) ->
   bound = (c.replace(src=c.src[:7] + tuple(UOp.const(x, dtypes.uint64) for x in num)) for c, num in zip(copies, nums))
   s = call.replace(src=(lin.replace(src=tuple(next(bound) if is_staged(c, dev) else c for c in lin.src)), call.src[1])).after(*s.src[1:])
 
-  # host side, after the submit
+  # host side, after the 8051's program
   def host_side(dep:UOp) -> UOp:
     link = usb_link(dev).after(dep)
     done = UOp.native("usb_begin").call(link, usb_fence(dev), link.index(2).load())
@@ -477,21 +433,11 @@ def usb_copy_rewriter(s:UOp, host_sides:list[Callable[[UOp], UOp]]|None=None) ->
       sent = UOp.native("usb_send" if cin else "usb_recv").call(link.after(loop), table, i, UOp.const(run, dtypes.int), word)
       done = at.after(sent).index(0).store(i + 1).backedge(loop, (i + 1 < k) & link.after(sent).index(5).load().eq(0)).end(live)
     return link.after(done).index(2).store(UOp.const(n, dtypes.uint64))
-  if host_sides is None: return host_side(s)
   host_sides.append(host_side)
   return s
 
 Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(name="src")), usb_copy)]) + Compiled.pm_prep
-Compiled.pm_encode = PatternMatcher([(UPat.sink().call(UPat(Ops.PARAM)).after(allow_any_len=True, name="s"),
-  usb_copy_rewriter)]) + Compiled.pm_encode # the copies of a submit go through the sram window
-Compiled.pm_lower += PatternMatcher([
-  # the gpu's memory is reached over usb
-  (UPat.native("memcpy").call(UPat.var("dst"), UPat.var("src"), UPat.var("n")), usb_memcpy),
-  (UPat.native("memset").call(UPat.var("dst"), UPat.const(0).or_casted(), UPat.var("n")),
-   lambda dst, n: usb_memcpy(dst, usb_zeros(dst.src[0].device).index(0), n, fill=True)),
-  (UPat.var("b").index(UPat.var("idx")).store(UPat.var("v")), lambda b, idx, v: usb_store(b, idx, v) if is_remote(b) else None),
-  (UPat.var("b").index(UPat.var("idx")).load(name="ld"), lambda b, idx, ld: usb_load(b, idx, ld) if is_remote(b) else None),
-  # the usb host calls get their bodies
+Compiled.pm_lower += PatternMatcher([ # the usb host calls get their bodies
   (UPat(Ops.CALL, src=(UPat.native("usb_begin"), UPat.var("link"), UPat.var("fence"), UPat.var("prev"))),
    lambda link, fence, prev: usb_begin(link, fence.getaddr("CPU"), prev)),
   (UPat(Ops.CALL, src=(UPat.native("usb_drain"), UPat.var("link"), UPat.var("fence"), UPat.var("need"))),
@@ -667,5 +613,3 @@ def setup_usb_rules(dev): # placeholders the gpu owns
   go = Buffer(dev.device, 4, options=BufferSpec(uncached=True, cpu_access=True, nolru=True), initial_value=bytes(4), allocator=dev.allocator)
   Compiled.link_bufs |= {to_name(dev.device, n): b for n, b in (("usb_host", host), ("usb_go", go), ("usb_asm24", dev.iface.ctrl))}
   dev.error_state = host.view(8, 40) # the link's error word
-
-if DEV.interface.startswith("MOCK"): from test.mockgpu.usb import MockUSB3 as USB3  # type: ignore  # noqa: F811
