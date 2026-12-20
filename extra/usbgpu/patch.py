@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, zlib, struct, hashlib
+import os, zlib, struct, hashlib, itertools
 from tinygrad.helpers import getenv
 from tinygrad.runtime.support.usb import USB3
 
@@ -79,20 +79,27 @@ config2 = bytes([
 part1 = patched_fw[:0xff00]
 part2 = patched_fw[0xff00:]
 
+def send_batch(cdbs:list[bytes], odata:list[bytes|None]|None=None, tags=itertools.count(1)): # scsi commands over bulk, the stock firmware's
+  for cdb, data in zip(cdbs, odata or [None] * len(cdbs)):
+    dev.bulk(struct.pack("<IIIBBB16s", 0x43425355, tag:=next(tags), len(data) if data is not None else 0, 0, 0, len(cdb), cdb))
+    if data is not None: dev.bulk(data)
+    sig, rtag, _, status = struct.unpack("<IIIB", dev.bulk(length=13, timeout=2000))
+    assert (sig, rtag, status) == (0x53425355, tag, 0)
+
 # config patch
 cdb = struct.pack('>BBB12x', 0xe1, 0x50, 0x0)
-dev.send_batch(cdbs=[cdb], odata=[config1])
+send_batch(cdbs=[cdb], odata=[config1])
 
 cdb = struct.pack('>BBB12x', 0xe1, 0x50, 0x1)
-dev.send_batch(cdbs=[cdb], odata=[config2])
+send_batch(cdbs=[cdb], odata=[config2])
 
 cdb = struct.pack('>BBI', 0xe3, 0x50, len(part1))
-dev.send_batch(cdbs=[cdb], odata=[part1])
+send_batch(cdbs=[cdb], odata=[part1])
 
 cdb = struct.pack('>BBI', 0xe3, 0xd0, len(part2))
-dev.send_batch(cdbs=[cdb], odata=[part2])
+send_batch(cdbs=[cdb], odata=[part2])
 
 cdb = struct.pack('>BB13x', 0xe8, 0x51)
-dev.send_batch(cdbs=[cdb])
+send_batch(cdbs=[cdb])
 
 print("done, you can disconnect the controller!")

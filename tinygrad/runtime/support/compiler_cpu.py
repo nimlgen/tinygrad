@@ -36,6 +36,17 @@ class TCCCompiler(ClangCompiler):
       if tcc.tcc_delete(s) or err: raise CompileError("tcc")
       return pathlib.Path(f.name).read_bytes()
 
+SDCC = ["sdcc", "-mmcs51", "--model-large", "--stack-auto", "--xstack"] # locals live on an external stack, direct ram has 64 bytes for programs
+
+class SDCCCompiler(Compiler): # 8051: a relocatable object, the node links it where it loads it
+  def __init__(self): super().__init__("compile_sdcc")
+  def compile(self, src:str) -> bytes:
+    with tempfile.TemporaryDirectory() as d:
+      pathlib.Path(d, "p.c").write_text(src)
+      ret = subprocess.run([*SDCC, "--std-c11", "--opt-code-size", "-c", "p.c", "-o", "p.rel"], cwd=d, capture_output=True)
+      if ret.returncode: raise CompileError(f"sdcc failed:\n{ret.stderr.decode()}")
+      return pathlib.Path(d, "p.rel").read_bytes()
+
 class X86Compiler(Compiler):
   def __init__(self): super().__init__(None)
   def compile(self, src:str) -> bytes: return bytes.fromhex(src)

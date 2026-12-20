@@ -8,8 +8,10 @@ from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.amd import AMDReg, import_asic_regs, import_soc
 from tinygrad.runtime.support.memory import MemoryManager
 from tinygrad.runtime.support.system import PCIDevice
-from extra.am2.ip import FAULT, RESET, CFG_FD, CFG_BASE, am_run, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
-from extra.am2.ip import gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw, am_init_hw, am_fini_hw, am_recover_hw
+from extra.am2.ip import FAULT, RESET, PARTIAL, CFG_FD, CFG_BASE, am_run, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
+from extra.am2.ip import gfx_setup_ring, sdma_setup_ring
+from extra.am2.ip import gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw, am_fini_hw, am_recover_hw
+from extra.am2.ip import am_boot_state, am_boot_steps, psp_start, psp_alloc_fw, psp_stage_fw, psp_free_fw
 
 # sdma before gfx: psp loads their firmware in this order
 INITSW_FUNCS = [gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw]
@@ -98,19 +100,21 @@ def am_init_sw(pci_dev:PCIDevice) -> SimpleNamespace:
   adev.soc = import_soc(adev.gc_ver)
 
   # Links of the programs: am_state, vram and mmio
-  state = Compiled.link_bufs[to_name(adev.device, "am_state")] = Buffer(adev.host, 8 * 8, options=BufferSpec(nolru=True), preallocate=True)
+  state = Compiled.link_bufs[to_name(adev.device, "am_state")] = Buffer(adev.host, 10 * 4, options=BufferSpec(nolru=True), preallocate=True)
   for name in ("vram", "mmio"):
     Compiled.link_bufs[to_name(adev.device, f"am_{name}")] = Buffer(adev.host, getattr(adev, name).nbytes,
                                                                      options=BufferSpec(external_ptr=getattr(adev, name).addr, nolru=True))
   cfg_fd, cfg_base = pci_dev.region()
-  adev.state = state.host.view(fmt='q')
-  for word in range(8): adev.state[word] = {RESET: getenv("AM_RESET", 0) == 1, CFG_FD: cfg_fd.fd, CFG_BASE: cfg_base}.get(word, 0)
+  adev.state = state.host.view(fmt='I')
+  for word in range(10): adev.state[word] = word == RESET and getenv("AM_RESET", 0) == 1
+  state.host.view(CFG_FD * 4, 4, fmt='i')[0], state.host.view(CFG_BASE * 4, 8, fmt='q')[0] = cfg_fd.fd, cfg_base
 
   # Memory manager, then the sw of the ip blocks
   adev.mm = MemoryManager(adev, adev.vram_size - adev.reserved_vram_size, boot_size=(3 << 20), pt_t=gmc_pt, va_shifts=[12, 21, 30, 39], va_bits=48,
     first_lv=am.AMDGPU_VM_PDB2, va_base=MemoryManager.va_allocator.base, reserve_ptable=not adev.large_bar,
     palloc_ranges=[(1 << (i + 12), (2 << 20) if i >= 9 else 0x1000) for i in range(9 * (3 - am.AMDGPU_VM_PDB2), -1, -1)])
   for init_sw in INITSW_FUNCS: init_sw(adev)
+  psp_alloc_fw(adev)
   return adev
 
 # AM boot process:
@@ -125,10 +129,14 @@ def am_init_sw(pci_dev:PCIDevice) -> SimpleNamespace:
 # To determine if the previous AM session finalized correctly, AM uses regSCRATCH_REG6 as a flag.
 def am_init(pci_dev:PCIDevice) -> SimpleNamespace:
   adev = am_init_sw(pci_dev)
-  am_run(adev, am_init_hw)
+  am_run(adev, am_boot_state)
+  for fn, *args in am_boot_steps(adev, bool(adev.state[PARTIAL])):
+    if fn is psp_start: psp_stage_fw(adev)
+    am_run(adev, fn, *args)
 
-  # Booting done: the tmr has its size, mappings flush the tlb
+  # Booting done: the tmr has its size, then the firmware below it goes, mappings flush the tlb
   psp_tmr_init(adev)
+  psp_free_fw(adev)
   adev.mm.on_range_mapped = lambda: am_run(adev, gmc_flush_tlb)
   adev.is_booting = False
   pci_dev.reset_lock(False)
@@ -147,3 +155,17 @@ def am_recover(adev, force=False) -> bool:
   am_run(adev, am_recover_hw)
   if DEBUG >= 3: print(f"am {adev.devfmt}: Recovery complete")
   return True
+
+class AM2Dev: # what ops_amd reads of an am device, booted and driven by am2's programs
+  def __init__(self, pci_dev:PCIDevice):
+    self.adev = adev = am_init(pci_dev)
+    self.mm, self.ip_ver, self.gc_info, self.doorbell64, self.is_vf = adev.mm, adev.ip_ver, adev.gc_info, adev.doorbell64, False
+    self.gfx = SimpleNamespace(xccs=adev.xccs, setup_ring=lambda *args: am_run(adev, gfx_setup_ring, *args))
+    self.sdma = SimpleNamespace(setup_ring=lambda *args: am_run(adev, sdma_setup_ring, *args))
+    self.ih = SimpleNamespace(interrupt_handler=lambda: ih_interrupt_handler(adev))
+  @property
+  def is_err_state(self) -> bool: return bool(self.adev.state[FAULT])
+  def is_hive(self) -> bool: return self.adev.is_hive
+  def paddr2xgmi(self, paddr:int) -> int: return self.adev.paddr_base + paddr
+  def recover(self, force=False) -> bool: return am_recover(self.adev, force)
+  def fini(self): am_fini(self.adev)

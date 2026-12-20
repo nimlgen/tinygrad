@@ -3,7 +3,7 @@ import math
 from collections import defaultdict, Counter
 from tinygrad.renderer import tc, Renderer
 from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, NativeInfo, range_str, axis_letters, promo_dtype
-from tinygrad.helpers import strip_parens, getenv, prod, dedup, Target, IMAGE, FLOAT16, is_image_shape
+from tinygrad.helpers import strip_parens, getenv, prod, dedup, to_tuple, Target, IMAGE, FLOAT16, is_image_shape
 from tinygrad.dtype import dtypes, DType, AddrSpace, truncate, to_storage_scalar
 
 base_rewrite = PatternMatcher([
@@ -13,6 +13,8 @@ base_rewrite = PatternMatcher([
 
   # range/loop/if/endif
   (UPat(Ops.RANGE, dtypes.void), lambda ctx: "for (;;) {"),
+  (UPat(Ops.RANGE, src=(UPat.any(c:=UPat(dtype=dtypes.bool).cast(name="c"), c.f(Ops.AFTER, allow_any_len=True)),), name="x"), # runs at most once
+   lambda ctx,x,c: f"if ({ctx[c.src[0]]}) {{ {ctx.render_dtype(x.dtype)} {ctx[x]} = 0;"),
   (UPat(Ops.RANGE, name="x"),
    lambda ctx,x: f"for ({ctx.render_dtype(x.dtype)} {ctx[x]} = 0; {ctx[x]} < {ctx[x.src[0]]}; {ctx[x]}++) {{"),
   (UPat(Ops.BACKEDGE, src=(UPat(), UPat(Ops.RANGE), UPat(name="c", dtype=dtypes.bool))), lambda ctx,c: f"  if (!({ctx[c]})) {{ break; }}\n}}"),
@@ -181,6 +183,7 @@ class CStyleLanguage(Renderer):
       return self[buf]+(f"[{idx.src[0].val}]" if buf.max_numel() > self.gep_arr_threshold else f".{'xyzwabcd'[idx.src[0].val]}")
     return f"({self[buf]}+{self[idx]})"
 
+  def render_def(self, u:UOp, name:str, val:str) -> str: return f"{self.render_type(u)} {name} = {val}"
   def render_buffer(self, x:UOp):
     prefix = f"{self.smem_align}{self.smem_prefix}" if x.addrspace == AddrSpace.LOCAL else ""
     suffix = f"[{x.max_numel()}]"
@@ -256,7 +259,7 @@ class CStyleLanguage(Renderer):
 
       if u.op in {Ops.ENDIF, Ops.END, Ops.BACKEDGE}: depth -= 1
       if (u.op is not Ops.CAST or u.max_numel() == 1) and ((u.op is Ops.CAST and u.src[0].op is Ops.CONST) or \
-        u.op in {Ops.INDEX, Ops.SHRINK, Ops.REFPARAM} or \
+        u.op in {Ops.INDEX, Ops.SHRINK, Ops.REFPARAM, Ops.EXTERN, Ops.GETADDR} or \
         (u.op is Ops.CALL and u.body.op is Ops.NATIVE and u.body.arg.fmt and u.arg.inline) or \
         (u.op is Ops.LOAD and u.src[0].addrspace == AddrSpace.REG and child_count[u] == 1) or \
         (u.op in {Ops.CAST, Ops.BITCAST} and u.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL)) or \
@@ -264,7 +267,7 @@ class CStyleLanguage(Renderer):
         r[u] = l
       else:
         if u.op not in {Ops.RANGE, Ops.BUFFER, Ops.BINARY} and u.dtype != dtypes.void:
-          l = f"{self.render_type(u)} {r[u]} = {l}" + (";" if u.op is not Ops.SPECIAL else "")
+          l = self.render_def(u, r[u], l) + (";" if u.op is not Ops.SPECIAL else "")
         elif u.op is Ops.CAST: l += ";"  # a discarded value renders as a bare statement
         kernel.append("\n".join("  "*depth + line for line in l.split("\n")))
         if prefix: c[prefix] += 1  # if it was used, increment
@@ -328,6 +331,46 @@ class ClangRenderer(CStyleLanguage):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_cpu import ClangCompiler
     self.compiler = ClangCompiler(target.arch.split(","))
+
+class SDCCRenderer(CStyleLanguage): # C for the 8051: int is 16 bits, data is xdata, a callee is its own program
+  has_local, global_max, packed_args, supports_float4 = False, (1, 0, 0), True, False
+  barrier = {None: "", "system": ""}
+  type_map = {**CStyleLanguage.type_map, dtypes.bool: "_Bool", dtypes.i32: "long", dtypes.u32: "unsigned long",
+              dtypes.i64: "long long", dtypes.u64: "unsigned long long"}
+  extra_matcher = pm_narrow_uint
+  string_rewrite = PatternMatcher([
+    (UPat.cvar("c").cast(dtypes.int64), lambda ctx,c: f"({c.val+1}ll-1)" if c.val == dtypes.int64.min else f"{c.val}ll"),
+    (UPat.cvar("c").cast(dtypes.uint64, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ull"),
+    (UPat.cvar("c").cast(dtypes.int32), lambda ctx,c: f"{c.val}l"),
+    (UPat.cvar("c").cast(dtypes.uint32, name="x"), lambda ctx,x,c: f"{truncate[x.dtype](c.val)}ul"),
+    # an address is the low 2 bytes of its arg: a cast of the 8 byte value costs sdcc the 8051's little stack
+    (UPat(Ops.REFPARAM, src=(UPat(), UPat(Ops.LOAD, name="v")), name="x"), lambda ctx,x,v: f"(({ctx.param_type(x)})*(__xdata unsigned*)&{ctx[v]})"),
+    # a table lives in xdata: a local would be on the external stack, and nothing runs the initializers of a loaded program
+    (UPat(Ops.BINARY, name="x"), lambda ctx,x: f"static unsigned char {ctx[x]}[{len(x.arg)}]; for (int i = 0; i < {len(x.arg)}; i++) "
+     f'{ctx[x]}[i] = "' + "".join(f"\\x{b:02x}" for b in x.arg) + '"[i];'),
+    # a buffer of the link is a symbol at its address, the address of it on a device is a symbol at a cell that holds it: the node links them
+    (UPat((Ops.EXTERN, Ops.GETADDR), name="x"), lambda ctx,x: ctx.render_link(x)),
+  ]) + base_rewrite
+  def render_link(self, x:UOp) -> str: # L_<name>, and L_<name>__<the device in hex>
+    if x.op is Ops.EXTERN:
+      self.syms.add(f"extern __xdata unsigned char L_{x.arg.name}[];")
+      return f"(({self.param_type(x)})L_{x.arg.name})"
+    base, off = x.src[0].buffer_view
+    self.syms.add(f"extern __xdata unsigned long long {(sym:=f'L_{base.arg.name}__{to_tuple(x.arg)[0].encode().hex()}')};")
+    return f"({sym}+{off}ull)"
+  def _render(self, uops:list[UOp]):
+    self.syms: set[str] = set()
+    return super()._render(uops)
+  def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
+    return super().render_kernel(function_name, kernel, bufs, uops, sorted(self.syms) + (prefix or []))
+  def _render_dtype(self, *args, **kwargs): return "__xdata " * (t:=super()._render_dtype(*args, **kwargs)).endswith("*") + t # pointers are xdata's
+  def render_def(self, u:UOp, name:str, val:str) -> str: # a wide value lives in xdata, a byte in a register
+    return f"static {self.render_type(u)} {name}; {name} = {val}" if u.dtype.itemsize > 2 else super().render_def(u, name, val)
+  def render_buffer(self, x:UOp): return f"static {super().render_buffer(x)}"
+  def __init__(self, target:Target):
+    super().__init__(target)
+    from tinygrad.runtime.support.compiler_cpu import SDCCCompiler
+    self.compiler = SDCCCompiler()
 
 class TCCRenderer(ClangRenderer):
   supports_float4 = False

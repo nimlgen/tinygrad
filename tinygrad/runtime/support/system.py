@@ -1,11 +1,12 @@
 from __future__ import annotations
-import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools
+import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools, json
 import fcntl
+from types import SimpleNamespace
 from tinygrad.device import BufferStorage, Buffer, Device
 from tinygrad.helpers import round_up, getenv, OSX, temp, DEBUG, pluralize, DEV
-from tinygrad.runtime.autogen import libc, pci, vfio
-from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, BumpAllocator, MMIOInterface, TLSFAllocator, MemoryManager
-from tinygrad.runtime.support.usb import USB3, CustomASM24Controller, USBMMIOInterface
+from tinygrad.runtime.autogen import libc, vfio
+from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, MMIOInterface, TLSFAllocator, MemoryManager, RemoteMMIOInterface
+from tinygrad.runtime.support.usb import asm24
 
 def filter_visible_devices(devs, device):
   assert (v:=getenv("HCQ_VISIBLE_DEVICES", "")) == "", f"HCQ_VISIBLE_DEVICES={v} is deprecated, use DEV={DEV.target(device, indices=v)} instead"
@@ -146,56 +147,6 @@ class _System:
     except IndexError: raise RuntimeError(f"{device}:{dev_id} does not exist ({pluralize('device', len(ds))} available)")
     return cl(device[:2], pcibus)
 
-  def pci_setup_usb_bars(self, usb:CustomASM24Controller, gpu_bus:int, mem_base:int, pref_mem_base:int) -> dict[int, tuple[int, int]]:
-    for bus in range(gpu_bus):
-      # All 3 values must be written at the same time.
-      buses = (0 << 0) | ((bus+1) << 8) | ((gpu_bus) << 16)
-      usb.pcie_cfg_req(pci.PCI_PRIMARY_BUS, bus=bus, dev=0, fn=0, value=buses, size=4)
-
-      usb.pcie_cfg_req(pci.PCI_MEMORY_BASE, bus=bus, dev=0, fn=0, value=(mem_base>>16) & 0xffff, size=2)
-      usb.pcie_cfg_req(pci.PCI_MEMORY_LIMIT, bus=bus, dev=0, fn=0, value=0xffff, size=2)
-      usb.pcie_cfg_req(pci.PCI_PREF_MEMORY_BASE, bus=bus, dev=0, fn=0, value=(pref_mem_base>>16) & 0xffff, size=2)
-      usb.pcie_cfg_req(pci.PCI_PREF_MEMORY_LIMIT, bus=bus, dev=0, fn=0, value=0xffff, size=2)
-      usb.pcie_cfg_req(pci.PCI_PREF_BASE_UPPER32,  bus=bus, dev=0, fn=0, value=pref_mem_base >> 32, size=4)
-      usb.pcie_cfg_req(pci.PCI_PREF_LIMIT_UPPER32, bus=bus, dev=0, fn=0, value=0xffffffff, size=4)
-
-      usb.pcie_cfg_req(pci.PCI_COMMAND, bus=bus, dev=0, fn=0, value=pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, size=1)
-
-    # resize bar 0
-    cap_ptr = 0x100
-    while cap_ptr:
-      if pci.PCI_EXT_CAP_ID(hdr:=usb.pcie_cfg_req(cap_ptr, bus=gpu_bus, dev=0, fn=0, size=4)) == pci.PCI_EXT_CAP_ID_REBAR:
-        cap = usb.pcie_cfg_req(cap_ptr + 0x04, bus=gpu_bus, dev=0, fn=0, size=4)
-        new_ctrl = (usb.pcie_cfg_req(cap_ptr + 0x08, bus=gpu_bus, dev=0, fn=0, size=4) & ~0x1F00) | ((int(cap >> 4).bit_length() - 1) << 8)
-        usb.pcie_cfg_req(cap_ptr + 0x08, bus=gpu_bus, dev=0, fn=0, value=new_ctrl, size=4)
-
-      cap_ptr = pci.PCI_EXT_CAP_NEXT(hdr)
-
-    mem_space_addr, bar_off, bars = [mem_base, pref_mem_base], 0, {}
-    while bar_off < 24:
-      cfg = usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off, bus=gpu_bus, dev=0, fn=0, size=4)
-      bar_mem, bar_64 = bool(cfg & pci.PCI_BASE_ADDRESS_MEM_PREFETCH), cfg & pci.PCI_BASE_ADDRESS_MEM_TYPE_64
-
-      if (cfg & pci.PCI_BASE_ADDRESS_SPACE) == pci.PCI_BASE_ADDRESS_SPACE_MEMORY:
-        usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off, bus=gpu_bus, dev=0, fn=0, value=0xffffffff, size=4)
-        lo = (usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off, bus=gpu_bus, dev=0, fn=0, size=4) & 0xfffffff0)
-
-        if bar_64: usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off + 4, bus=gpu_bus, dev=0, fn=0, value=0xffffffff, size=4)
-        hi = (usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off + 4, bus=gpu_bus, dev=0, fn=0, size=4) if bar_64 else 0)
-
-        bar_size = ((~(((hi << 32) | lo) & ~0xf)) + 1) & (0xffffffffffffffff if bar_64 else 0xffffffff)
-
-        usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off, bus=gpu_bus, dev=0, fn=0, value=mem_space_addr[bar_mem] & 0xffffffff, size=4)
-        if bar_64: usb.pcie_cfg_req(pci.PCI_BASE_ADDRESS_0 + bar_off + 4, bus=gpu_bus, dev=0, fn=0, value=mem_space_addr[bar_mem] >> 32, size=4)
-
-        bars[bar_off // 4] = (mem_space_addr[bar_mem], bar_size)
-        mem_space_addr[bar_mem] += round_up(bar_size, 2 << 20)
-
-      bar_off += 8 if bar_64 else 4
-
-    usb.pcie_cfg_req(pci.PCI_COMMAND, bus=gpu_bus, dev=0, fn=0, value=pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, size=1)
-    return bars
-
   def flock_acquire(self, name:str) -> int:
     os.umask(0) # Set umask to 0 to allow creating files with 0666 permissions
 
@@ -286,24 +237,23 @@ class USBPCIDevice(PCIDevice):
   def __init__(self, devpref:str, dev, pcibus):
     self.pcibus = pcibus
     self.lock_fd = System.flock_acquire(f"{devpref.lower()}_{pcibus.lower()}.lock")
-    usb = USB3(dev)
-    if DEBUG >= 1: print(f"am {self.pcibus}: product string: {usb.product!r}")
-    self.usb: CustomASM24Controller = CustomASM24Controller(usb)
-    self._bar_info = System.pci_setup_usb_bars(self.usb, gpu_bus=4, mem_base=0x10000000, pref_mem_base=(32 << 30))
-    self.sram = BumpAllocator(size=0x80000, wrap=False) # asm24 controller sram
+    self.usb, self.host = asm24(pcibus), f"CPU:{pcibus}" # the controller's 8051 is the gpu's host
+    if DEBUG >= 1: print(f"am {self.pcibus}: product string: {self.usb.usb.product!r}")
+    bars = struct.unpack('<12Q', self.usb.run(self.usb.exports["_pci_setup"], bytes(96))) # its firmware sets up the bridges and the bars
+    self._bar_info = list(zip(bars[::2], bars[1::2]))
 
-  def dma_view(self, ctrl_addr, size): return USBMMIOInterface(self.usb, ctrl_addr, size, fmt='B', pcimem=False)
-  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
-    return self.dma_view(0xf000 + (off:=self.sram.alloc(size)), size), [0x200000 + off]
-
-  def read_config(self, offset:int, size:int): return self.usb.pcie_cfg_req(offset, bus=4, dev=0, fn=0, size=size)
-  def write_config(self, offset:int, value:int, size:int): self.usb.pcie_cfg_req(offset, bus=4, dev=0, fn=0, value=value, size=size)
+  def cfg(self, off:int, size:int, val:int|None=None) -> int: # the firmware's config call, the gpu is at bus 4
+    return struct.unpack_from('<I', self.usb.run(0x1C, struct.pack('<QQHB', (4 << 24) | off, val or 0, 0x04 if val is None else 0x44, size)), 8)[0]
+  def read_config(self, offset:int, size:int): return self.cfg(offset, size)
+  def write_config(self, offset:int, value:int, size:int): self.cfg(offset, size, value)
+  def region(self, idx=0): return SimpleNamespace(fd=-1), 4 << 24 # type: ignore[override] # the host's config reads go to bus 4
 
   def bar_info(self, bar_idx:int) -> tuple[int, int]: return self._bar_info[bar_idx]  # type: ignore[override]
   def bar_size(self, bar_idx:int) -> int: return self._bar_info[bar_idx][1]
   def map_bar(self, bar, off=0, addr=0, size=None, fmt='B'):
-    return USBMMIOInterface(self.usb, self.bar_info(bar)[0] + off, size or self.bar_info(bar)[1], fmt)
+    return RemoteMMIOInterface(self.usb, bar, self.bar_info(bar)[0] + off, size or self.bar_info(bar)[1], fmt)
   def resize_bar(self, bar_idx:int): pass # already resized
+  def reset_lock(self, lock=True): pass # the controller's flock is the lock
 
 @dataclasses.dataclass
 class PCIAllocationMeta: mapping:VirtMapping; has_cpu_mapping:bool; hMemory:int=0 # noqa: E702
@@ -386,26 +336,6 @@ class RemoteCmd(enum.IntEnum):
 
 REMOTE_REQ, REMOTE_RESP = '<BIIQQQ', '<BQQ' # (cmd, dev, bar, arg0, arg1, arg2) and (status, resp0, resp1)
 
-class RemoteMMIOInterface(MMIOInterface):
-  # memory of the node at its address: reads are round trips, writes are posted in order
-  def __init__(self, dev:RemotePCIDevice, residx:int, addr:int, nbytes:int, fmt='B', off=0, sysmem=False):
-    self.dev, self.residx, self.addr, self.nbytes, self.fmt, self.off, self.sysmem = dev, residx, addr, nbytes, fmt, off, sysmem
-  def __getitem__(self, k):
-    sl, el = k if isinstance(k, slice) else slice(k, k + 1), struct.calcsize(self.fmt)
-    st, en = (sl.start or 0) * el, (len(self) if sl.stop is None else sl.stop) * el
-    cmd, addr = (RemoteCmd.SYSMEM_READ, self.addr) if self.sysmem else (RemoteCmd.MMIO_READ, self.off)
-    data = self.dev.rpc(cmd, addr + st, en - st, bar=self.residx, readout_size=en - st)[2]
-    res = data if self.fmt == 'B' else list(struct.unpack(f'<{(en - st) // el}{self.fmt}', data))
-    return res if isinstance(k, slice) else res[0]
-  def __setitem__(self, k, v):
-    st = ((k.start or 0) if isinstance(k, slice) else k) * struct.calcsize(self.fmt)
-    data = (bytes(v) if self.fmt == 'B' else struct.pack(f'<{len(v)}{self.fmt}', *v)) if isinstance(k, slice) else struct.pack(f'<{self.fmt}', v)
-    cmd = RemoteCmd.SYSMEM_WRITE if self.sysmem else RemoteCmd.MMIO_WRITE
-    self.dev._post(self.dev.sock, cmd, (self.addr if self.sysmem else self.off) + st, len(data), dev=self.dev.dev_id, bar=self.residx, payload=data)
-  def view(self, offset:int=0, size:int|None=None, fmt=None) -> MMIOInterface:
-    return RemoteMMIOInterface(self.dev, self.residx, self.addr + offset, (self.nbytes - offset) if size is None else size,
-                               fmt or self.fmt, self.off + offset, self.sysmem)
-
 class RemotePCIDevice(PCIDevice):
   @staticmethod
   def connect(host:str, port:int) -> socket.socket: return RemotePCIDevice._connect(socket.gethostbyname(host), port)
@@ -455,13 +385,19 @@ class RemotePCIDevice(PCIDevice):
 
   def rpc(self, cmd:RemoteCmd, *args:int, bar:int=0, payload:bytes|memoryview=b'', readout_size:int=0) -> tuple[int, int, bytes]:
     return RemotePCIDevice._rpc(self.sock, cmd, *args, dev=self.dev_id, bar=bar, payload=payload, readout_size=readout_size)
+  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int:
+    return self.rpc(RemoteCmd.LOAD_PROG, len(lib), len(ids:=json.dumps(dict(links)).encode()), payload=lib + ids)[0]
 
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
-    n, _, _ = self.rpc(RemoteCmd.MAP_SYSMEM, size, int(contiguous), vaddr)
+    n, _, _ = self.rpc(RemoteCmd.MAP_SYSMEM, round_up(size, mmap.PAGESIZE), int(contiguous), vaddr)
     host_va, *paddrs = struct.unpack(f'<{n // 8}Q', self._recvall(self.sock, n))
     return self.cpu_view(host_va, size), paddrs
   def free_sysmem(self, view:MMIOInterface): self.rpc(RemoteCmd.UNMAP_SYSMEM, view.addr, view.nbytes)
-  def cpu_view(self, addr:int, size:int) -> MMIOInterface: return RemoteMMIOInterface(self, 0, addr, size, sysmem=True)
+  def cpu_view(self, addr:int, size:int) -> MMIOInterface: return RemoteMMIOInterface(self, None, addr, size)
+  def xfer_read(self, bar:int|None, at:int, n:int) -> bytes: # reads are round trips, writes are posted in order
+    return self.rpc(RemoteCmd.SYSMEM_READ if bar is None else RemoteCmd.MMIO_READ, at, n, bar=bar or 0, readout_size=n)[2]
+  def xfer_write(self, bar:int|None, at:int, data:bytes):
+    self._post(self.sock, RemoteCmd.SYSMEM_WRITE if bar is None else RemoteCmd.MMIO_WRITE, at, len(data), dev=self.dev_id, bar=bar or 0, payload=data)
   def reset_lock(self, lock=True): pass # no local lock for a remote device
   def reset(self): self.rpc(RemoteCmd.RESET)
   def read_config(self, offset:int, size:int): return self.rpc(RemoteCmd.CFG_READ, offset, size)[0]

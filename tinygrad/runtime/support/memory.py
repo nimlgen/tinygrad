@@ -11,6 +11,24 @@ class MMIOInterface:
   def view(self, offset:int=0, size:int|None=None, fmt=None) -> MMIOInterface:
     return MMIOInterface(self.addr+offset, (self.nbytes - offset) if size is None else size, fmt=fmt or self.fmt)
 
+class RemoteMMIOInterface(MMIOInterface):
+  # memory its owner moves: dev.xfer_read(bar, at, n) and dev.xfer_write(bar, at, data), at is off plus the index. bar None is its sysmem
+  def __init__(self, dev, bar:int|None, addr:int, nbytes:int, fmt='B', off:int|None=None): # pylint: disable=super-init-not-called
+    self.dev, self.bar, self.addr, self.nbytes, self.fmt, self.off = dev, bar, addr, nbytes, fmt, addr if off is None else off
+  def __getitem__(self, k):
+    sl, el = k if isinstance(k, slice) else slice(k, k + 1), struct.calcsize(self.fmt)
+    st, en = (sl.start or 0) * el, (len(self) if sl.stop is None else sl.stop) * el
+    data = self.dev.xfer_read(self.bar, self.off + st, en - st)
+    res = data if self.fmt == 'B' else list(struct.unpack(f'<{(en - st) // el}{self.fmt}', data))
+    return res if isinstance(k, slice) else res[0]
+  def __setitem__(self, k, v):
+    st = ((k.start or 0) if isinstance(k, slice) else k) * struct.calcsize(self.fmt)
+    data = (bytes(v) if self.fmt == 'B' else struct.pack(f'<{len(v)}{self.fmt}', *v)) if isinstance(k, slice) else struct.pack(f'<{self.fmt}', v)
+    self.dev.xfer_write(self.bar, self.off + st, data)
+  def view(self, offset:int=0, size:int|None=None, fmt=None) -> MMIOInterface:
+    return RemoteMMIOInterface(self.dev, self.bar, self.addr + offset, (self.nbytes - offset) if size is None else size, fmt or self.fmt,
+                               self.off + offset)
+
 class BumpAllocator:
   def __init__(self, size:int, base:int=0, wrap:bool=True): self.size, self.ptr, self.base, self.wrap = size, 0, base, wrap
   def alloc(self, size:int, alignment:int=1) -> int:

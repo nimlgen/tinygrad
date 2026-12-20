@@ -82,7 +82,6 @@ class MockMMU:
         paddr = pa + (addr - tva)
         if not is_sys: return self.gpu.vram_addr + paddr
         return self.paddr_to_host(paddr)
-    if self.gpu.host_dma: return addr
     raise ValueError(f"addr {addr:#x} not mapped (sys_aperture=[{sys_lo:#x}, {sys_hi:#x}])")
 
 class MockIPBlock:
@@ -281,7 +280,7 @@ class MockAMGPU(AMDGPU):
     self.arch = "rdna4"
     self._sysmem_map:dict[int,int] = {}
     self._next_sysmem_paddr = 0x100000000
-    self.mmu, self.host_dma = MockMMU(self), False
+    self.mmu = MockMMU(self)
     self.mmio = MockMMIOInterface(self)
     self._preboot()
 

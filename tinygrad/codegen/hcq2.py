@@ -109,7 +109,7 @@ def copy_bytes(dst:UOp, src:UOp, n:int) -> UOp: return UOp.param(0, dtypes.u8, n
 def _is_link_patch(w:UOp) -> bool:
   if w.op is Ops.GETADDR: return unwrap_lane(w.src[0])[0].op is not Ops.PARAM # an input's is runtime
   if w.op is Ops.BUFFER: return w.addrspace is AddrSpace.GLOBAL # a register is written at runtime
-  if w.op in {Ops.LOAD, Ops.CALL, Ops.PARAM}: return False
+  if w.op in {Ops.LOAD, Ops.CALL, Ops.PARAM, Ops.REFPARAM}: return False
   if w.op is Ops.PROGRAM: return True
   return all(_is_link_patch(s) for s in w.src)
 
@@ -181,7 +181,8 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   if not (device:=get_enqueue_dev(call)): return None
 
   from tinygrad.runtime.ops_disk import is_disk_read
-  host, peer, iface = host_of(device), devs[device == devs[0]], (t:=Device.target_for(device)).interface or t.device
+  peer, iface = devs[device == devs[0]], (t:=Device.target_for(device)).interface or t.device
+  host = host_of() if iface.endswith("USB") else host_of(device) # this machine moves usb bytes, whoever submits
   reach = {"PYTHON", "NPY", "DISK"} if iface.endswith("USB") else {iface, "PYTHON"} | ({"DISK"} if is_disk_read(call) else set()) # ops_disk stages it
   if t.device != host and peer not in (device, host) and (host_of(peer) != host or ((o:=Device.target_for(peer)).interface or o.device) not in reach):
     stage = UOp.alloc(src.max_shape, src.dtype, device=host)
@@ -438,10 +439,13 @@ def _param_for(u:UOp, slot:int) -> UOp:
   name = f"{u.arg.name}_{slot}" if u.op in (Ops.ALLOC, Ops.EXTERN) and u.arg.name else None
   return UOp.param(slot, u.dtype, u.max_numel(), host_of(), name=name)
 
-def lift(call:UOp, root:bool=False) -> UOp: # callees are lifted already
+def is_linked(u:UOp, links:str|None) -> bool: return u.op is Ops.EXTERN and u.arg.name is not None and u.device == links
+
+def lift(call:UOp, root:bool=False, links:str|None=None) -> UOp: # callees are lifted already. links: a host that links its buffers of the link
   body, args = graph_rewrite(call.body, pm_lift_deps + pm_renumber_slots, init_ctx=itertools.count, walk=True, name="lift deps"), list(call.src[1:])
-  nodes = body.toposort(gate=lambda u: u.op is not Ops.GETADDR)
-  leaves = dedup([u for u in nodes if _needs_arg(u, root)] + [g for u in nodes for g in u.src if g.op is Ops.GETADDR])
+  nodes, linked = body.toposort(gate=lambda u: u.op is not Ops.GETADDR), lambda u: is_linked(u, links)
+  leaves = [u for u in nodes if _needs_arg(u, root) and not linked(u)] + [g for u in nodes for g in u.src if g.op is Ops.GETADDR]
+  leaves = dedup([u for u in leaves if not (u.op is Ops.GETADDR and linked(u.src[0].storage_base))])
   slots = args + (new:=[u for u in leaves if u not in args])
   body = body.substitute({u: _param_for(u, slots.index(u)) for u in leaves}, walk=True)
 
@@ -449,8 +453,18 @@ def lift(call:UOp, root:bool=False) -> UOp: # callees are lifted already
   own = {p: args[p.arg.slot].without_after for u in new for p in u.toposort() if p.op is Ops.PARAM and p.arg.name and not _needs_arg(p, root)}
   return call.replace(src=(body, *args, *UOp.sink(*new).substitute(own, walk=True).src))
 
+def bare(a:UOp) -> UOp: # a view without its deps: the call keeps them
+  a = a.without_after
+  return a if a.op is Ops.EXTERN else a.replace(src=(bare(a.src[0]), *a.src[1:]))
+
+def link_args(ctx:str, call:UOp) -> UOp|None: # a function gets the buffers of the link in its body: it is specialized on them, top down
+  linked = {i: bare(a) for i, a in enumerate(call.src[1:]) if is_linked(a.storage_base, ctx)}
+  params = {u: linked[u.arg.slot] for u in call.body.toposort() if u.op is Ops.PARAM and u.arg.slot in linked}
+  return call.replace(src=(call.body.substitute(params), *call.src[1:])) if params else None
+pm_link_args = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), link_args)])
+
 pm_lift = PatternMatcher([
   # a param of a lowered function
   (UPat(Ops.PARAM, name="u"), lambda u: u.replace(arg=replace(u.arg, device=None)) if u.arg.name is not None else None),
-  (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lift), # lift allocs and getaddrs
+  (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), lambda ctx, call: lift(call, links=ctx)), # lift allocs and getaddrs
 ])
