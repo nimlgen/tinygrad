@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools
+import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools, json
 import fcntl
 from types import SimpleNamespace
 from tinygrad.device import BufferStorage, Buffer, Device
@@ -433,6 +433,8 @@ class RemotePCIDevice(PCIDevice):
 
   def rpc(self, cmd:RemoteCmd, *args:int, bar:int=0, payload:bytes|memoryview=b'', readout_size:int=0) -> tuple[int, int, bytes]:
     return RemotePCIDevice._rpc(self.sock, cmd, *args, dev=self.dev_id, bar=bar, payload=payload, readout_size=readout_size)
+  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int:
+    return self.rpc(RemoteCmd.LOAD_PROG, len(lib), len(ids:=json.dumps(dict(links)).encode()), payload=lib + ids)[0]
 
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
     n, _, _ = self.rpc(RemoteCmd.MAP_SYSMEM, round_up(size, mmap.PAGESIZE), int(contiguous), vaddr)

@@ -1,5 +1,5 @@
 from __future__ import annotations
-import platform, ctypes, struct, json
+import platform, ctypes, struct
 from typing import Any
 from tinygrad.helpers import OSX, unwrap, data64_le, cpu_profile, DEV, select_first_inited
 from tinygrad.device import Compiled, Program, HostAllocator, BufferSpec, renderer_name
@@ -26,9 +26,7 @@ class CPUProgram(Program['CPUDevice']):
     self.emulator:Any = None
     self.lvp = obj.target.renderer == "LVP"
     self.packer = struct.Struct(''.join(unwrap(dt.fmt) for _, dt in TinyELF.iter_sig(self.signature)))
-    if dev.remote is not None:
-      link_ids = json.dumps({n:p.fxn for n,p in links.items()}).encode()
-      self.fxn:Any = dev.remote.rpc(RemoteCmd.LOAD_PROG, len(obj.lib), len(link_ids), payload=obj.lib + link_ids)[0]
+    if dev.remote is not None: self.fxn:Any = dev.remote.load_prog(obj.lib, obj.name, tuple((n, p.fxn) for n, p in links.items()))
     else:
       self.buf = dev.allocator.alloc(len(obj.lib), BufferSpec(nolru=True))
       loaded = self._load(obj.lib, self.buf.buf)
@@ -62,12 +60,6 @@ class CPUProgram(Program['CPUDevice']):
       else: self.fxn(kernargs)
     return float(unwrap(prof.en) - prof.st) * 1e-6 if wait else None
 
-class NodeProgram(Program['CPUDevice']): # a program of the 8051: a link asking for its address loads it there, after the programs it calls
-  def __init__(self, dev:CPUDevice, obj:TinyELF, links:dict[str, NodeProgram]):
-    self.node, self.obj, self.links = dev.remote, obj, links
-  @property
-  def fxn(self) -> int: return self.node.load_prog(self.obj.lib, self.obj.name, tuple((n, p.fxn) for n, p in self.links.items()))
-
 class CPUDevice(Compiled):
   renderers = [ClangRenderer, CPULLVMRenderer, LVPRenderer, X86Renderer, TCCRenderer, SDCCRenderer]
 
@@ -77,8 +69,8 @@ class CPUDevice(Compiled):
     elif len(parts) == 3: self.remote = RemotePCIDevice("CPU", f"remote:{device[4:]}:0", RemotePCIDevice.connect(parts[1], int(parts[2])))
     arch = {'amd64':'x86_64', 'aarch64':'arm64'}.get(m:=platform.machine().lower(), m)+",native"
     host = select_first_inited([TCCRenderer, CPULLVMRenderer, ClangRenderer], "no host renderer", None, DEV.target("CPU", arch=arch))
-    prg, hcq = (NodeProgram, "SDCC") if isinstance(self.remote, CustomASM24Controller) else (CPUProgram, renderer_name(type(host), "CPU"))
-    super().__init__(device, HostAllocator(self), prg, arch=arch, props={"copy": 0, "hcq": hcq})
+    hcq = "SDCC" if isinstance(self.remote, CustomASM24Controller) else renderer_name(type(host), "CPU")
+    super().__init__(device, HostAllocator(self), CPUProgram, arch=arch, props={"copy": 0, "hcq": hcq})
 
   def synchronize(self, timeout:int|None=None):
     if isinstance(self.remote, RemotePCIDevice): self.remote.rpc(RemoteCmd.PING)

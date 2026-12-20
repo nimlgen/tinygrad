@@ -111,9 +111,11 @@ class CustomASM24Controller:
       self.xfer_write(None, cell:=self.cells.setdefault((sym, val), self.bufs.alloc(8)), struct.pack('<Q', val))
     return cell
 
-  def unload(self): # every program goes: the boot's once it is done
+  def unload(self): # every program goes: the boot's once it is done, and the programs of this node that tinygrad keeps
+    from tinygrad.engine.realize import runtime_cache
     self.code.ptr, self.data.ptr = 0, 0
     self.loaded.clear()
+    for k in [k for k in runtime_cache if k[1] == self.device]: del runtime_cache[k]
 
   def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int: # linked at the end of its code and data, then loaded
     links += tuple((f"L_{s}", self.link_sym(s)) for s in sorted(set(re.findall(r"S _L_(\w+) Ref", lib.decode(errors="ignore")))))
