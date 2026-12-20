@@ -8,7 +8,7 @@ from tinygrad.device import Buffer, BufferSpec, Compiled, Device, is_iface_usb, 
 from tinygrad.codegen import to_program
 from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, to_name, get_time_ms, layout_args, get_call_kernel_args
 from tinygrad.codegen.compile import lower_call
-from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAllocator
+from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAllocator, RemoteMMIOInterface
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.compiler_cpu import SDCC, sdcc_runtime
 
@@ -92,9 +92,9 @@ class CustomASM24Controller:
     self.usb, self.cfg_writes = usb, list[tuple[int, int, int, int]]()
 
     # Custom firmware now boots with PCIe off. Power it on before probing the link.
-    ltssm = self.read(0xB450, 1)[0]
+    ltssm = self.xfer_read(None, 0xB450, 1)[0]
     if ltssm != 0x78: self.set_pcie_power(True)
-    ltssm = self.read(0xB450, 1)[0]
+    ltssm = self.xfer_read(None, 0xB450, 1)[0]
     if ltssm != 0x78: raise RuntimeError(f"PCIe link not up (LTSSM=0x{ltssm:02X}), custom firmware not ready")
     self.bufs, self.code = TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xCE00, base=0x3200, wrap=False)
     self.data = BumpAllocator(0x1C00, base=0x4000, wrap=False) # static values of programs, up to the external stack at 0x5C00
@@ -109,7 +109,7 @@ class CustomASM24Controller:
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
     return self.cpu_view(self.bufs.alloc(size), size), []
   def free_sysmem(self, view:MMIOInterface): self.bufs.free(view.addr)
-  def cpu_view(self, addr:int, size:int) -> MMIOInterface: return USBMMIOInterface(self, addr, size, "B", pcimem=False)
+  def cpu_view(self, addr:int, size:int) -> MMIOInterface: return RemoteMMIOInterface(self, None, addr, size)
 
   def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int|None: # linked at the end of its code and data, then loaded
     if (addr:=self.loaded.get(key:=(lib, name, links))) is not None: return addr # programs of the same code load once
@@ -138,9 +138,6 @@ class CustomASM24Controller:
     self.loaded[key] = int(unwrap(re.search(rf"C:\s+([0-9A-F]{{8}})\s+_{name}\s", sym)).group(1), 16)
     return self.loaded[key]
 
-  def _f0_out(self, fmt_type:int, byte_en:int, address:int, value:int, mode:int=0):
-    self.usb.control_write(0xF0, fmt_type | (byte_en << 8), mode & 0x03, struct.pack('<III', address & 0xFFFFFFFF, address >> 32, value), 5000)
-
   def fw(self, fn:int, addr:int, val:int, n:int, fmt:int) -> int: # one of the firmware's calls (0xF5), its args back: a read's data
     self.usb.control_write(0xF5, fn, data=struct.pack('<QQHB', addr, val, fmt, n), timeout=5000)
     return struct.unpack_from('<I', self.usb.control_read(0xF5, 19), 8)[0]
@@ -150,66 +147,23 @@ class CustomASM24Controller:
     if value is not None: self.cfg_writes.append((bus, byte_addr, value, size)) # the setup a reset of the gpu takes, its host writes it again
     return self.fw(0x1C, (bus << 24) | (dev << 19) | (fn << 16) | byte_addr, value or 0, size, 0x04 if value is None else 0x44)
 
-  def pcie_mem_write(self, address:int, data:bytes):
-    """Streaming PCIe memory write via 0xF0 mode 1 + bulk OUT. Data is little-endian dwords on the wire."""
-    if not data: return
-    assert len(data) % 4 == 0, f"pcie_mem_write requires 4-byte aligned size, got {len(data)}"
-    for off in range(0, len(data), STREAM):
-      chunk = data[off:off+STREAM]
-      self._f0_out(0x60, 0x0F, address + off, len(chunk) // 4, mode=1)
-      self.usb.bulk_write(chunk)
+  def xfer_read(self, bar:int|None, at:int, n:int) -> bytes|memoryview: # the gpu's memory: 0xF0 then bulk in. its xdata: 0xE4
+    if bar is None: return b''.join(bytes(self.usb.control_read(0xE4, min(0xFF, n - off), value=at + off)) for off in range(0, n, 0xFF))
+    assert n % 4 == 0 and at % 4 == 0, f"pcie reads are whole dwords, got {at=:#x} {n=}"
+    self.usb.control_write(0xF0, 0x0F20, 2, struct.pack('<QI', at, n // 4), 5000)
+    return self.usb.bulk_read(n, timeout=30000)
 
-  def pcie_mem_read(self, address:int, nbytes:int) -> memoryview:
-    """Streaming PCIe memory read via 0xF0 mode 2 + bulk IN. Returns little-endian bytes."""
-    assert nbytes % 4 == 0, f"pcie_mem_read requires 4-byte aligned size, got {nbytes}"
-    self._f0_out(0x20, 0x0F, address, nbytes // 4, mode=2)
-    return self.usb.bulk_read(nbytes, timeout=30000)
-
-  def read(self, base_addr:int, length:int) -> bytes:
-    """Read from chip XDATA via vendor control IN (bRequest=0xE4). wValue=addr, wLength=size."""
-    result = b''
-    for off in range(0, length, 0xFF):
-      chunk = min(0xFF, length - off)
-      result += self.usb.control_read(0xE4, chunk, value=base_addr + off)
-    return result
-
-  def write(self, base_addr:int, data:bytes):
-    """Write to chip XDATA via vendor control OUT (bRequest=0xE5). wValue=addr, wIndex=val."""
-    for off, val in enumerate(data): self.usb.control_write(0xE5, value=base_addr + off, index=val)
-
-  def scsi_write(self, buf:bytes, slot_start:int=0):
-    """Write to SRAM via 0xF2 vendor command + bulk OUT."""
-    buf_padded = buf + b'\x00' * (round_up(len(buf), 512) - len(buf))
-    self.usb.control_write(0xF2, value=len(buf_padded) // 512, index=(slot_start & 0xFF) | (ceildiv(len(buf_padded), 0x4000) << 8))
-    self.usb.bulk_write(buf_padded)
-
-class USBMMIOInterface(MMIOInterface):
-  def __init__(self, usb, addr, size, fmt, pcimem=True): # pylint: disable=super-init-not-called
-    self.usb, self.addr, self.nbytes, self.fmt, self.el_sz, self.pcimem = usb, addr, size, fmt, struct.calcsize(fmt), pcimem
-
-  def _off_from_index(self, index):
-    if isinstance(index, slice): return ((index.start or 0) * self.el_sz, ((index.stop or len(self))-(index.start or 0)) * self.el_sz)
-    return (index * self.el_sz, self.el_sz)
-
-  def __getitem__(self, index):
-    off, sz = self._off_from_index(index)
-    if self.pcimem:
-      assert sz % 4 == 0 and off % 4 == 0, f"pcie_mem_read requires 4-byte aligned access, got off={off}, sz={sz}"
-      data = self.usb.pcie_mem_read(self.addr + off, sz)
-    else: data = self.usb.read(self.addr + off, sz)
-    return (data if self.fmt == 'B' else memoryview(data).cast(self.fmt).tolist()) if isinstance(index, slice) else int.from_bytes(data, "little")
-
-  def __setitem__(self, index, data):
-    off, _ = self._off_from_index(index)
-    data = struct.pack(self.fmt, data) if isinstance(data, int) else bytes(data)
-    if not self.pcimem: self.usb.scsi_write(data) if self.addr == 0xf000 else self.usb.write(self.addr + off, data)
+  def xfer_write(self, bar:int|None, at:int, data:bytes): # the gpu's memory: 0xF0 then bulk out. its xdata: 0xF4, the sram's window 0xF2
+    if bar is None and at == 0xf000: # the sram in whole sectors
+      self.usb.control_write(0xF2, value=ceildiv(len(data), 512), index=ceildiv(len(data), 0x4000) << 8)
+      self.usb.bulk_write(data.ljust(round_up(len(data), 512), b'\0'))
+    elif bar is None:
+      for off in range(0, len(data), 512): self.usb.control_write(0xF4, at + off, 0, data[off:off+512])
     else:
-      # writes are whole dwords
-      assert len(data) % 4 == 0 and off % 4 == 0, f"pcie_mem_write requires 4-byte aligned access, got off={off}, sz={len(data)}"
-      self.usb.pcie_mem_write(self.addr+off, data)
-
-  def view(self, offset:int=0, size:int|None=None, fmt=None):
-    return USBMMIOInterface(self.usb, self.addr+offset, self.nbytes-offset if size is None else size, fmt=fmt or self.fmt, pcimem=self.pcimem)
+      assert len(data) % 4 == 0 and at % 4 == 0, f"pcie writes are whole dwords, got {at=:#x} n={len(data)}"
+      for off in range(0, len(data), STREAM):
+        self.usb.control_write(0xF0, 0x0F60, 1, struct.pack('<QI', at + off, len(chunk:=data[off:off+STREAM]) // 4), 5000)
+        self.usb.bulk_write(chunk)
 
 @functools.cache
 def asm24(pcibus:str) -> CustomASM24Controller: # one handle per controller: its gpu and its 8051 share it

@@ -5,8 +5,8 @@ from types import SimpleNamespace
 from tinygrad.device import BufferStorage, Buffer, Device
 from tinygrad.helpers import round_up, getenv, OSX, temp, DEBUG, pluralize, DEV
 from tinygrad.runtime.autogen import libc, pci, vfio
-from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, MMIOInterface, TLSFAllocator, MemoryManager
-from tinygrad.runtime.support.usb import CustomASM24Controller, USBMMIOInterface, asm24
+from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, MMIOInterface, TLSFAllocator, MemoryManager, RemoteMMIOInterface
+from tinygrad.runtime.support.usb import CustomASM24Controller, asm24
 
 def filter_visible_devices(devs, device):
   assert (v:=getenv("HCQ_VISIBLE_DEVICES", "")) == "", f"HCQ_VISIBLE_DEVICES={v} is deprecated, use DEV={DEV.target(device, indices=v)} instead"
@@ -293,8 +293,6 @@ class USBPCIDevice(PCIDevice):
     self._bar_info = System.pci_setup_usb_bars(self.usb, gpu_bus=4, mem_base=0x10000000, pref_mem_base=(32 << 30))
     self.cfg_setup = [(((bus - 4) << 24) + off, val, size) for bus, off, val, size in self.usb.cfg_writes] # at the gpu's config, bus 4
 
-  def dma_view(self, ctrl_addr, size): return USBMMIOInterface(self.usb, ctrl_addr, size, fmt='B', pcimem=False)
-
   def read_config(self, offset:int, size:int): return self.usb.pcie_cfg_req(offset, bus=4, dev=0, fn=0, size=size)
   def write_config(self, offset:int, value:int, size:int): self.usb.pcie_cfg_req(offset, bus=4, dev=0, fn=0, value=value, size=size)
   def region(self, idx:int=vfio.VFIO_PCI_CONFIG_REGION_INDEX): return SimpleNamespace(fd=-1), 4 << 24 # the host's config reads go to bus 4
@@ -302,7 +300,7 @@ class USBPCIDevice(PCIDevice):
   def bar_info(self, bar_idx:int) -> tuple[int, int]: return self._bar_info[bar_idx]  # type: ignore[override]
   def bar_size(self, bar_idx:int) -> int: return self._bar_info[bar_idx][1]
   def map_bar(self, bar, off=0, addr=0, size=None, fmt='B'):
-    return USBMMIOInterface(self.usb, self.bar_info(bar)[0] + off, size or self.bar_info(bar)[1], fmt)
+    return RemoteMMIOInterface(self.usb, bar, self.bar_info(bar)[0] + off, size or self.bar_info(bar)[1], fmt)
   def resize_bar(self, bar_idx:int): pass # already resized
 
 @dataclasses.dataclass
@@ -386,26 +384,6 @@ class RemoteCmd(enum.IntEnum):
 
 REMOTE_REQ, REMOTE_RESP = '<BIIQQQ', '<BQQ' # (cmd, dev, bar, arg0, arg1, arg2) and (status, resp0, resp1)
 
-class RemoteMMIOInterface(MMIOInterface):
-  # memory of the node at its address: reads are round trips, writes are posted in order
-  def __init__(self, dev:RemotePCIDevice, residx:int, addr:int, nbytes:int, fmt='B', off=0, sysmem=False):
-    self.dev, self.residx, self.addr, self.nbytes, self.fmt, self.off, self.sysmem = dev, residx, addr, nbytes, fmt, off, sysmem
-  def __getitem__(self, k):
-    sl, el = k if isinstance(k, slice) else slice(k, k + 1), struct.calcsize(self.fmt)
-    st, en = (sl.start or 0) * el, (len(self) if sl.stop is None else sl.stop) * el
-    cmd, addr = (RemoteCmd.SYSMEM_READ, self.addr) if self.sysmem else (RemoteCmd.MMIO_READ, self.off)
-    data = self.dev.rpc(cmd, addr + st, en - st, bar=self.residx, readout_size=en - st)[2]
-    res = data if self.fmt == 'B' else list(struct.unpack(f'<{(en - st) // el}{self.fmt}', data))
-    return res if isinstance(k, slice) else res[0]
-  def __setitem__(self, k, v):
-    st = ((k.start or 0) if isinstance(k, slice) else k) * struct.calcsize(self.fmt)
-    data = (bytes(v) if self.fmt == 'B' else struct.pack(f'<{len(v)}{self.fmt}', *v)) if isinstance(k, slice) else struct.pack(f'<{self.fmt}', v)
-    cmd = RemoteCmd.SYSMEM_WRITE if self.sysmem else RemoteCmd.MMIO_WRITE
-    self.dev._post(self.dev.sock, cmd, (self.addr if self.sysmem else self.off) + st, len(data), dev=self.dev.dev_id, bar=self.residx, payload=data)
-  def view(self, offset:int=0, size:int|None=None, fmt=None) -> MMIOInterface:
-    return RemoteMMIOInterface(self.dev, self.residx, self.addr + offset, (self.nbytes - offset) if size is None else size,
-                               fmt or self.fmt, self.off + offset, self.sysmem)
-
 class RemotePCIDevice(PCIDevice):
   @staticmethod
   def connect(host:str, port:int) -> socket.socket: return RemotePCIDevice._connect(socket.gethostbyname(host), port)
@@ -461,7 +439,11 @@ class RemotePCIDevice(PCIDevice):
     host_va, *paddrs = struct.unpack(f'<{n // 8}Q', self._recvall(self.sock, n))
     return self.cpu_view(host_va, size), paddrs
   def free_sysmem(self, view:MMIOInterface): self.rpc(RemoteCmd.UNMAP_SYSMEM, view.addr, view.nbytes)
-  def cpu_view(self, addr:int, size:int) -> MMIOInterface: return RemoteMMIOInterface(self, 0, addr, size, sysmem=True)
+  def cpu_view(self, addr:int, size:int) -> MMIOInterface: return RemoteMMIOInterface(self, None, addr, size)
+  def xfer_read(self, bar:int|None, at:int, n:int) -> bytes: # reads are round trips, writes are posted in order
+    return self.rpc(RemoteCmd.SYSMEM_READ if bar is None else RemoteCmd.MMIO_READ, at, n, bar=bar or 0, readout_size=n)[2]
+  def xfer_write(self, bar:int|None, at:int, data:bytes):
+    self._post(self.sock, RemoteCmd.SYSMEM_WRITE if bar is None else RemoteCmd.MMIO_WRITE, at, len(data), dev=self.dev_id, bar=bar or 0, payload=data)
   def reset_lock(self, lock=True): pass # no local lock for a remote device
   def reset(self): self.rpc(RemoteCmd.RESET)
   def read_config(self, offset:int, size:int): return self.rpc(RemoteCmd.CFG_READ, offset, size)[0]
