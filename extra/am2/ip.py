@@ -48,13 +48,15 @@ def am_peek(st:UOp, mem:UOp, i:UOp, out:UOp) -> UOp: # a volatile read, zero onc
   mem, out = mem.replace(arg=dataclasses.replace(mem.arg, volatile=True)), out.after(out.index(0).store(0))
   return UOp.cond(am_ok(st), lambda mem: out.index(0).store(mem.index(i).load()), mem).sink()
 
+def am_word(off:int) -> UOp: return UOp.const(off // 4, dtypes.int32 if off < 1 << 33 else dtypes.int64) # a narrow index is a smaller call on the 8051
+
 def am_load(st:UOp, mem:UOp, off:UOp|int) -> tuple[UOp, UOp]: # a word at a byte offset
   word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
-  st = st.after(am_peek(st, mem.bitcast(dtypes.uint32), UOp.const(off, dtypes.int64) // 4, word.index(0)))
+  st = st.after(am_peek(st, mem.bitcast(dtypes.uint32), am_word(off), word.index(0)))
   return st, word.after(st).index(0).load()
 
 def am_store(st:UOp, mem:UOp, off:UOp|int, val:UOp|int) -> UOp:
-  return st.after(am_poke(st, mem.bitcast(dtypes.uint32), UOp.const(off, dtypes.int64) // 4, UOp.const(val, dtypes.uint32)))
+  return st.after(am_poke(st, mem.bitcast(dtypes.uint32), am_word(off), UOp.const(val, dtypes.uint32)))
 
 def am_memcpy(st:UOp, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows: words of data the program fills in
   # the bytes up to the last one that is not zero, then zeros: a command is mostly zeros

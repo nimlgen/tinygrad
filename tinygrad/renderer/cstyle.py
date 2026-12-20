@@ -346,21 +346,9 @@ class SDCCRenderer(CStyleLanguage): # C for the 8051: int is 16 bits, data is xd
     # a table lives in xdata: a local would be on the external stack, and nothing runs the initializers of a loaded program
     (UPat(Ops.BINARY, name="x"), lambda ctx,x: f"static unsigned char {ctx[x]}[{len(x.arg)}]; for (int i = 0; i < {len(x.arg)}; i++) "
      f'{ctx[x]}[i] = "' + "".join(f"\\x{b:02x}" for b in x.arg) + '"[i];')]) + base_rewrite
-  stack_page = 0x5C # spills live on sdcc's external stack: this page of xdata, P2 picks it, the node links its pointers
   def render_def(self, u:UOp, name:str, val:str) -> str: # a wide value lives in xdata, a byte in a register
     return f"static {self.render_type(u)} {name}; {name} = {val}" if u.dtype.itemsize > 2 else super().render_def(u, name, val)
   def render_buffer(self, x:UOp): return f"static {super().render_buffer(x)}"
-  def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str: # a kernel's entry points P2 at its stack
-    if not uops[-1].arg.kernel: return super().render_kernel(function_name, kernel, bufs, uops, prefix)
-    body = super().render_kernel(f"{function_name}_body", kernel, bufs, uops, prefix)
-    # sdcc's spills need all of 0x43-0xff: the firmware's stack (0x3d up to sp, 0x83) waits in the next xdata page, sp and P2 at its
-    # end. sp goes back before the copy back, so an interrupt pushes above it
-    save, copy = f"mov 0xA0,#{self.stack_page + 1}\n mov r0,#0x3D\n mov r1,#0\n", "\n inc r1\n mov a,r0\n inc r0\n cjne a,sp,"
-    entry = f"mov r2,0xA0\n mov 0xA0,#{self.stack_page + 1}\n mov r1,#0xC7\n mov a,sp\n movx @r1,a\n dec r1\n mov a,r2\n movx @r1,a\n" \
-            f" {save}00001$:\n mov a,@r0\n movx @r1,a{copy}00001$\n mov sp,#0x42\n mov 0xA0,#{self.stack_page}\n mov _spx,#0\n" \
-            f" lcall _{function_name}_body\n mov 0xA0,#{self.stack_page + 1}\n mov r1,#0xC7\n movx a,@r1\n mov sp,a\n" \
-            f" {save}00002$:\n movx a,@r1\n mov @r0,a{copy}00002$\n mov r1,#0xC6\n movx a,@r1\n mov 0xA0,a\n ret" # args stay in dptr
-    return f"{body}\nvoid {function_name}(void) __naked {{ __asm\n {entry}\n__endasm; }}"
   def __init__(self, target:Target):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_cpu import SDCCCompiler

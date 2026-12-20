@@ -6,7 +6,6 @@ from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import AxisType, KernelInfo, UOp, UPat, Ops, PatternMatcher, uopfunc, graph_rewrite
 from tinygrad.device import Buffer, BufferSpec, Compiled, Device, is_iface_usb, host_of
 from tinygrad.codegen import to_program
-from tinygrad.renderer.cstyle import SDCCRenderer
 from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, to_name, get_time_ms, layout_args, get_call_kernel_args
 from tinygrad.codegen.compile import lower_call
 from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAllocator
@@ -206,7 +205,7 @@ def asm24(pcibus:str) -> CustomASM24Controller: # one handle per controller: its
 class ASM24Node: # the controller's 8051 runs the programs we link and load into its code ram. the map of its memory is ours
   def __init__(self, pcibus:str):
     self.usb, self.bufs, self.code = asm24(pcibus), TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0xD000, base=0x3000, wrap=False)
-    self.data = BumpAllocator(SDCCRenderer.stack_page * 0x100 - 0x4000, base=0x4000, wrap=False) # static values of programs
+    self.data = BumpAllocator(0x1C00, base=0x4000, wrap=False) # static values of programs, up to the external stack at 0x5C00
     self.loaded, self.gen = dict[tuple[bytes, str, tuple[tuple[str, int], ...]], int](), 0 # programs in the code ram, dropped all at once
     words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (self.usb.usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
     Compiled.link_bufs[to_name(f"CPU:{pcibus}", "usb_host")] = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
