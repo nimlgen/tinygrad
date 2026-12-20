@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ctypes, dataclasses, functools, hashlib
+import ctypes, functools, hashlib
 from types import SimpleNamespace
 from typing import Literal
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
@@ -8,6 +8,7 @@ from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbit
 from tinygrad.runtime.autogen import libc, pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support import memory
+from tinygrad.runtime.support.system import RCFG, WCFG
 from tinygrad.runtime.support.amd import import_module
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear
@@ -17,13 +18,11 @@ AM_DEBUG, VERSION = getenv("AM_DEBUG", 0), 0xA000000D
 
 # **** state
 
-# the u32 words of am_state, CFG_BASE is u64: every access of a program is after it, python and the programs share them
-ERR, RET, TMR, PARTIAL, FAULT, RESET, CFG_FD, CFG_BASE = 0, 1, 2, 3, 4, 5, 6, 8
+# the u32 words of am_state: every access of a program is after it, python and the programs share them
+ERR, RET, TMR, PARTIAL, FAULT, RESET = 0, 1, 2, 3, 4, 5
 
-def am_state(adev) -> UOp: return UOp.extern((10,), dtypes.uint32, adev.host, to_name(adev.device, "am_state"))
-def am_mem(adev, name:str) -> UOp: # the gpu's memory: volatile, a host that is not the cpu reaches it over pcie
-  mem = UOp.extern((getattr(adev, name).nbytes,), dtypes.uint8, adev.host, to_name(adev.device, f"am_{name}"))
-  return mem.replace(arg=dataclasses.replace(mem.arg, volatile=True))
+def am_state(adev) -> UOp: return UOp.extern((6,), dtypes.uint32, adev.host, to_name(adev.device, "am_state"))
+def am_mem(adev, name:str) -> UOp: return adev.pci_dev.bars[{"vram": 0, "mmio": 5}[name]] # the gpu's memory
 def am_ok(st:UOp) -> UOp: return st.index(ERR).load().eq(0)
 def am_set(st:UOp, word:int, val:UOp|int) -> UOp: return st.after(st.index(word).store(UOp.const(val, dtypes.uint32)))
 
@@ -69,90 +68,28 @@ def am_memcpy(st:UOp, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows:
 
 def am_sleep(st:UOp, s:float) -> UOp: return UOp.cond(am_ok(st), lambda st: ccall(libc.usleep, UOp.const(int(s * 1e6), dtypes.uint32).after(st)), st)
 
-@uopfunc
-def am_cfg(st:UOp, fn, off:UOp, val:UOp, size:UOp, out:UOp) -> UOp: # out is the word of the pci config space, pwrite writes val
-  st = st.after(out.after(st).index(0).store(val))
-  fd, base = st.index(CFG_FD).load().cast(dtypes.int32), st.bitcast(dtypes.int64).index(CFG_BASE // 2).load()
-  return UOp.cond(am_ok(st), lambda st: ccall(fn, fd, out.after(st).index(0), size.cast(dtypes.uint64), base + off.cast(dtypes.int64)), st).sink()
-
-def RCFG(st:UOp, off:UOp|int, size:UOp|int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the pci config space, pwrite writes val
-  word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
-  args = (UOp.const(off, dtypes.int32), UOp.const(val, dtypes.uint32), UOp.const(size, dtypes.uint8)) # narrow: a call is cheap on a small host
-  st = st.after(am_cfg(st, fn, *args, word.index(0), name=f"am_{fn.__name__}")) # a name each: they share no program
-  return st, word.after(st).index(0).load()
-
-def WCFG(st:UOp, off:UOp|int, val:UOp|int, size:UOp|int) -> UOp: # read back to flush
-  return RCFG(RCFG(st, off, size, libc.pwrite, val)[0], off, size)[0]
-
-
-# **** pci: what an os does for a gpu behind bridges. a host without one runs it, and again after the gpu's reset
-
-def am_bars(adev) -> UOp: return UOp.extern((24,), dtypes.uint32, adev.host, to_name(adev.device, "am_bars")) # address and size of each bar, u64s
-
 def am_for(st:UOp, n:int, body) -> UOp: # body(st, i) n times
   i = UOp.range(n, next(UOp.unique_num), dtype=dtypes.int)
   return st.after(UOp(Ops.NOOP).after(body(st.after(i), i)).end(i))
 
 @uopfunc
-def pci_setup(st:UOp, adev, gpu_bus:int=4, mem_base:int=0x10000000, pref_mem_base:int=32 << 30) -> UOp:
-  def bridge(st:UOp, bus:UOp) -> UOp: # the config offsets are the gpu's: its bridges are on the buses below
-    at = (bus - gpu_bus) * (1 << 24)
-    # All 3 values must be written at the same time.
-    st = WCFG(st, at + pci.PCI_PRIMARY_BUS, (bus.cast(dtypes.uint32) + 1) * 256 + (gpu_bus << 16), 4)
-
-    st = WCFG(st, at + pci.PCI_MEMORY_BASE, (mem_base >> 16) & 0xffff, 2)
-    st = WCFG(st, at + pci.PCI_MEMORY_LIMIT, 0xffff, 2)
-    st = WCFG(st, at + pci.PCI_PREF_MEMORY_BASE, (pref_mem_base >> 16) & 0xffff, 2)
-    st = WCFG(st, at + pci.PCI_PREF_MEMORY_LIMIT, 0xffff, 2)
-    st = WCFG(st, at + pci.PCI_PREF_BASE_UPPER32, pref_mem_base >> 32, 4)
-    st = WCFG(st, at + pci.PCI_PREF_LIMIT_UPPER32, 0xffffffff, 4)
-
-    return WCFG(st, at + pci.PCI_COMMAND, pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, 1)
-  st = am_for(st, gpu_bus, bridge)
-
-  # resize bar 0: a bounded walk of the extended capabilities, it stays at 0 once it is over
-  cap_ptr, top = (UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG) for _ in range(2))
-  def ext_cap(st:UOp, _) -> UOp:
-    cap = cap_ptr.after(st).index(0).load()
-    st, hdr = RCFG(st, cap, 4)
-    def resize(st:UOp) -> UOp: # the largest size it supports: the top bit of the sizes
-      st, sizes = RCFG(st, cap + 0x04, 4)
-      st, ctrl = RCFG(st, cap + 0x08, 4)
-      def bit(st:UOp, i:UOp) -> UOp: return top.after(st).index(0).store(top.after(st).index(0).load() + (sizes >> 5 >> i).ne(0).cast(dtypes.uint32))
-      st = am_for(st.after(top.after(st).index(0).store(0)), 27, bit)
-      return WCFG(st, cap + 0x08, (ctrl & 0xffffe0ff) | (top.after(st).index(0).load() << 8), 4)
-    st = UOp.cond(cap.ne(0) & (hdr & 0xffff).eq(pci.PCI_EXT_CAP_ID_REBAR), resize, st)
-    return cap_ptr.after(st).index(0).store(cap.ne(0).where((hdr >> 20) & 0xffc, 0))
-  st = am_for(st.after(cap_ptr.after(st).index(0).store(0x100)), 48, ext_cap)
-
-  # the bars: the next address of memory and of prefetchable memory, in 2 MB. the upper half of a 64 bit bar is skipped
-  mem_space, skip = UOp.placeholder((2,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
-  bases = [mem_space.after(st).index(i).store(base >> 21) for i, base in enumerate((mem_base, pref_mem_base))]
-  st = st.after(*bases, skip.after(st).index(0).store(0))
-  def bar(st:UOp, i:UOp) -> UOp:
-    bar_off, out = i * 4 + pci.PCI_BASE_ADDRESS_0, am_bars(adev)
-    st, cfg = RCFG(st, bar_off, 4)
-    bar_mem, bar_64 = ((cfg & pci.PCI_BASE_ADDRESS_MEM_PREFETCH) >> 3).cast(dtypes.int), (cfg & pci.PCI_BASE_ADDRESS_MEM_TYPE_64).ne(0)
-    is_bar = (cfg & pci.PCI_BASE_ADDRESS_SPACE).eq(pci.PCI_BASE_ADDRESS_SPACE_MEMORY) & skip.after(st).index(0).load().eq(0)
-    def assign(st:UOp) -> UOp:
-      st, lo = RCFG(WCFG(st, bar_off, 0xffffffff, 4), bar_off, 4)
-      st, hi = RCFG(UOp.cond(bar_64, lambda st: WCFG(st, bar_off + 4, 0xffffffff, 4), st), bar_off + 4, 4)
-
-      # the size in two words: 64 bits are costly on a small host
-      size_lo = ((lo & 0xfffffff0) ^ 0xffffffff) + 1
-      size_hi = bar_64.where((hi ^ 0xffffffff) + size_lo.eq(0).cast(dtypes.uint32), 0)
-
-      addr = mem_space.after(st).index(bar_mem).load()
-      st = WCFG(st, bar_off, addr << 21, 4)
-      st = UOp.cond(bar_64, lambda st: WCFG(st, bar_off + 4, addr >> 11, 4), st)
-
-      st = st.after(*[out.after(st).index(i * 4 + j).store(word) for j, word in enumerate((addr << 21, addr >> 11, size_lo, size_hi))])
-      return mem_space.after(st).index(bar_mem).store(addr + (size_hi << 11) + (size_lo >> 21) + (size_lo & 0x1fffff).ne(0).cast(dtypes.uint32))
-    st = UOp.cond(is_bar, assign, st)
-    return skip.after(st).index(0).store((is_bar & bar_64).cast(dtypes.uint32))
-  st = am_for(st, 6, bar)
-
-  return WCFG(st, pci.PCI_COMMAND, pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, 1).sink()
+def pci_disable_aspm(st:UOp, adev) -> UOp: # RET is the pcie capability
+  # L1 across retimers makes reads oscillate to 0xffffffff; power on defaults it enabled. Clearing the GPU endpoint
+  # alone suffices: L1 only engages when both ends of the link enable it.
+  cfg, cap = adev.pci_dev.cfg, UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+  st, first = RCFG(st, cfg, pci.PCI_CAPABILITY_LIST, 1)
+  def walk(st:UOp, _) -> UOp: # bound the walk: a dead link can return 0xff pointers forever
+    at = cap.after(st).index(0).load()
+    st, cap_id = RCFG(st, cfg, at + pci.PCI_CAP_LIST_ID, 1)
+    st, nxt = RCFG(st, cfg, at + pci.PCI_CAP_LIST_NEXT, 1)
+    return cap.after(st).index(0).store((at.ne(0) & cap_id.ne(pci.PCI_CAP_ID_EXP)).where(nxt & 0xfc, at))
+  st = am_for(st.after(cap.after(st).index(0).store(first & 0xfc)), 48, walk)
+  at = cap.after(st).index(0).load()
+  st, cap_id = RCFG(st, cfg, at + pci.PCI_CAP_LIST_ID, 1)
+  st, lnkctl = RCFG(st, cfg, at + pci.PCI_EXP_LNKCTL, 2)
+  found = at.ne(0) & cap_id.eq(pci.PCI_CAP_ID_EXP)
+  st = UOp.cond(found, lambda st: WCFG(st, cfg, at + pci.PCI_EXP_LNKCTL, lnkctl & ~pci.PCI_EXP_LNKCTL_ASPMC & 0xffff, 2), st)
+  return st.index(RET).store(found.where(at, 0)).sink()
 
 def RREG32(st:UOp, adev, reg:str, inst=0) -> tuple[UOp, UOp]:
   if (addr:=adev.regs[reg].addr[inst]) < len(adev.mmio): return am_load(st, am_mem(adev, "mmio"), addr * 4)
@@ -1036,17 +973,17 @@ def am_mode1_reset(st:UOp, adev) -> UOp:
   for halt in [gfx_halt_engines, sdma_halt_engines]: st = st.after(halt(st, adev))
   st = am_sleep(st, 0.1)
   st = am_sleep(st.after(smu_mode1_reset(st, adev)), 0.5)
-  if hasattr(adev.pci_dev, "bars"): st = st.after(pci_setup(st, adev)) # a gpu no os sets up: its bridges are new, and so are its bars
+  st = st.after(adev.pci_dev.setup(st)) # what its host does again: a gpu no os sets up has new bridges, and so new bars
 
   # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port completion timeout
   msg = f"am {adev.devfmt}: gpu did not return from mode1 reset, reboot required"
-  return wait_cond(st, adev, lambda st: RCFG(st, pci.PCI_VENDOR_ID, 2), value=0x1002, timeout_ms=2000, msg=msg).sink()
+  return wait_cond(st, adev, lambda st: RCFG(st, adev.pci_dev.cfg, pci.PCI_VENDOR_ID, 2), value=0x1002, timeout_ms=2000, msg=msg).sink()
 
 @uopfunc
 def am_reset(st:UOp, adev) -> UOp:
   # No dma during the reset. A gpu with a live sos and smu was set up: a mode1 reset makes it new
-  st, cmd = RCFG(st, pci.PCI_COMMAND, 2)
-  st = WCFG(st, pci.PCI_COMMAND, cmd & ~pci.PCI_COMMAND_MASTER, 2)
+  st, cmd = RCFG(st, adev.pci_dev.cfg, pci.PCI_COMMAND, 2)
+  st = WCFG(st, adev.pci_dev.cfg, pci.PCI_COMMAND, cmd & ~pci.PCI_COMMAND_MASTER, 2)
   st, sos = psp_sos_alive(st, adev)
   st = UOp.cond(sos, lambda st: smu_send_msg(st, adev, adev.smu_mod.PPSMC_MSG_GetSmuVersion, 0, timeout=100, suppress=True), st)
   st, smu = RREG32(st, adev, "mmMP1_SMN_C2PMSG_90")
@@ -1055,10 +992,10 @@ def am_reset(st:UOp, adev) -> UOp:
 
   # The reset enables aspm again: L1 across retimers makes reads oscillate to 0xffffffff. Then the dma is back
   if adev.pcie_cap:
-    st, lnkctl = RCFG(st, adev.pcie_cap + pci.PCI_EXP_LNKCTL, 2)
-    st = WCFG(st, adev.pcie_cap + pci.PCI_EXP_LNKCTL, lnkctl & ~pci.PCI_EXP_LNKCTL_ASPMC, 2)
-  st, cmd = RCFG(st, pci.PCI_COMMAND, 2)
-  return WCFG(st, pci.PCI_COMMAND, cmd | pci.PCI_COMMAND_MASTER, 2).sink()
+    st, lnkctl = RCFG(st, adev.pci_dev.cfg, adev.pcie_cap + pci.PCI_EXP_LNKCTL, 2)
+    st = WCFG(st, adev.pci_dev.cfg, adev.pcie_cap + pci.PCI_EXP_LNKCTL, lnkctl & ~pci.PCI_EXP_LNKCTL_ASPMC, 2)
+  st, cmd = RCFG(st, adev.pci_dev.cfg, pci.PCI_COMMAND, 2)
+  return WCFG(st, adev.pci_dev.cfg, pci.PCI_COMMAND, cmd | pci.PCI_COMMAND_MASTER, 2).sink()
 
 # a full boot sets up every block, a partial boot (of a gpu am booted and finalized) keeps these
 INITHW_FUNCS = [gfx_init_hw, sdma_init_hw]

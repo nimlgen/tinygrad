@@ -75,6 +75,11 @@ def get_runtime(device:str, ast:UOp, cache=True):
     if cache: runtime_cache[key] = runtime
   return runtime
 
+def free_runtimes(): # like the buffers of a full device: the programs of the nodes go, and what was linked with them links again
+  for key in [k for k in runtime_cache if Device[k[1]].node is not None]: del runtime_cache[key]
+  for dev in Device._opened_devices: unwrap(Device[dev].node).unload() if Device[dev].node is not None else None
+  Compiled.unloads += 1
+
 # **************** run linear ****************
 
 capturing: list = []  # put classes with an add_export method in here
@@ -216,10 +221,14 @@ pm_resolve_link = PatternMatcher([
 ])
 
 @rewrite_group(lambda _,input_uops=None,ret=None: f"Link {pluralize('Kernel', len(ret.src))}")
-def link_linear(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
+def link_linear(linear:UOp, input_uops:list[UOp]|None=None, retry=True) -> UOp:
   # link opens the devices the linear uses, opening a device registers its link buffers and rules
   for d in devices_of(linear): Device[d]
-  linked = graph_rewrite(linear, Compiled.pm_link, walk=True, name="link programs") if Compiled.pm_link.patterns else linear
+  try: linked = graph_rewrite(linear, Compiled.pm_link, walk=True, name="link programs") if Compiled.pm_link.patterns else linear
+  except MemoryError:
+    if not retry: raise
+    free_runtimes()
+    return link_linear(linear, input_uops, retry=False)
   ctx = LinkCtx(input_uops or [])
   linked = graph_rewrite(linked, pm_resolve_link+Compiled.pm_link, ctx=ctx, walk=True, name="link")
   if ctx.refs: linked = linked.replace(src=(linked.src[0].after(*dedup(ctx.refs)), *linked.src[1:])) # attach refs to linear

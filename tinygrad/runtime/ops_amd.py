@@ -13,11 +13,11 @@ from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.runtime.autogen import kfd, hsa, amdgpu_kd, amdgpu_drm, libc
 from tinygrad.runtime.autogen.am import am, pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
-from tinygrad.runtime.support.memory import MMIOInterface, AddrSpace
-from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, USBPCIDevice, MAP_FIXED, MAP_NORESERVE
+from tinygrad.runtime.support.memory import MMIOInterface, NodeMMIOInterface, AddrSpace
+from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, MAP_FIXED, MAP_NORESERVE
 from tinygrad.runtime.support.am.amdev import AMDev, AMMemoryManager
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
-from tinygrad.runtime.support.usb import asm24_list, setup_usb_rules, usb_reset
+from tinygrad.runtime.support.usb import asm24, asm24_list, asm24_open, setup_usb_rules, usb_reset
 if getenv("IOCTL"): import extra.hip_gpu_driver.hip_ioctl  # noqa: F401 # pylint: disable=unused-import
 
 SQTT = ContextVar("SQTT", abs(VIZ.value)>=2)
@@ -783,13 +783,16 @@ class USBAllocator(AMDAllocator): # the host program reads another device's memo
   def map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr)
   def _unmap(self, mapping:BufferStorage): pass
 
-class USBIface(PCIIface):
+class USBIface(PCIIface): # the gpu of a usb controller: its 8051 is its host, am2's programs boot and drive it
+  host = property(lambda self: self.pci_dev.cfg.device)
+
   def __init__(self, dev, dev_id): # pylint: disable=super-init-not-called
     if dev_id >= len(visible:=filter_visible_devices(asm24_list(), "AMD")):
       raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(visible))} available)")
-    self.dev, self.pci_dev, self.vram_bar, self.count = dev, USBPCIDevice("AM", *visible[dev_id]), 0, len(visible)
+    self.usb = asm24(visible[dev_id][1])
+    self.dev, self.pci_dev, self.vram_bar, self.count = dev, asm24_open(self.usb), 0, len(visible)
     from extra.am2.amdev import AM2Dev
-    self.dev_impl = AM2Dev(self.pci_dev) # the 8051 boots and drives it with am2's programs
+    self.dev_impl = AM2Dev(self.pci_dev)
     self._compute_props()
 
   @functools.cached_property
@@ -798,7 +801,7 @@ class USBIface(PCIIface):
     # 0x5000. the host's view starts at the sys page's controller address 0xa000, which puts the sram on its scsi window 0xf000
     vaddr, pieces = self.dev_impl.mm.alloc_vaddr(size=0x85000), [(0x0, 0x820000, 0x1000), (0x1000, 0x822000, 0x1000), (0x5000, 0x200000, 0x80000)]
     for off, paddr, n in pieces: self.dev_impl.mm.map_range(vaddr + off, n, [(paddr, n)], aspace=AddrSpace.SYS, uncached=True)
-    view = self.pci_dev.usb.cpu_view(0xa000, 0x85000)
+    view = NodeMMIOInterface(Device[self.host].node, 0xa000, 0x85000)
     for off, n in ((0x800, 4), (0x5000, 0x80000)): view.view(off, n)[:] = bytes(n) # no stale fence or sentinel
     return Buffer(self.dev.device, 0x85000, options=BufferSpec(external_ptr=vaddr), opaque=BufferStorage(vaddr, host=view))
 

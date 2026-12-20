@@ -4,6 +4,7 @@ from tinygrad.tensor import Tensor, all_tensors
 from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE
 from tinygrad.uop.ops import UOp, Variable, Ops
 from tinygrad.engine.realize import capturing, link_linear, run_linear
+from tinygrad.device import Compiled
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import create_linear
 from tinygrad.codegen.memory import memory_plan_rewrite, _collect_bufs
@@ -45,6 +46,7 @@ class CapturedJit(Generic[ReturnType]):
   expected_input_info: list[tuple[UOp, tuple[Variable, ...]]]  # (view, bound variables) per input
   var_vals: dict[str, int]  # the values of the Variables at capture, inputs are replaced every call
   _linked: UOp|None = None
+  _unloads: int = 0
   _copies: dict[tuple[UOp, ...], tuple[UOp, dict[UOp, UOp]]] = field(default_factory=dict)  # aliased inputs -> (linked copies, staging)
 
   def __reduce__(self): return self.__class__, (self.ret, self._linear, self._externs, self.expected_names, self.expected_input_info, self.var_vals)
@@ -57,7 +59,8 @@ class CapturedJit(Generic[ReturnType]):
     return [(t, *ub) for t in get_parameters(self.ret) if (ub:=t.uop.unbind_all())[1]]
 
   def __call__(self, input_uops:list[UOp], var_vals:dict[str, int]) -> ReturnType:
-    if self._linked is None: self._linked = link_linear(self._linear, [*input_uops, *self._externs])
+    if self._linked is None or self._unloads != Compiled.unloads:
+      self._linked, self._unloads = link_linear(self._linear, [*input_uops, *self._externs]), Compiled.unloads
     # aliased inputs
     if (aliased:=tuple(u for u in input_uops if u in self._jit_bufs)) not in self._copies:
       if any(u.on_disk() for u in aliased): raise JitError("cannot make an independent copy of a written DISK input")

@@ -1,31 +1,21 @@
 from __future__ import annotations
 import ctypes, collections, functools, array
+from typing import cast
 from types import SimpleNamespace
 from tinygrad.helpers import getenv, DEBUG, to_mv, to_name, to_function_name
-from tinygrad.device import Buffer, BufferSpec, Compiled, host_of
-from tinygrad.runtime.autogen import pci
+from tinygrad.device import Buffer, BufferSpec, Compiled
+from tinygrad.uop.ops import UOp
 from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.amd import AMDReg, import_asic_regs, import_soc
 from tinygrad.runtime.support.memory import MemoryManager
-from tinygrad.runtime.support.system import PCIDevice
-from extra.am2.ip import FAULT, RESET, PARTIAL, CFG_FD, CFG_BASE, am_run, pci_setup, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
+from tinygrad.runtime.support.system import PCIDev
+from extra.am2.ip import FAULT, RESET, PARTIAL, am_run, pci_disable_aspm, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
 from extra.am2.ip import gfx_setup_ring, sdma_setup_ring
 from extra.am2.ip import gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw, am_fini_hw, am_recover_hw
 from extra.am2.ip import am_boot_state, am_boot_steps, psp_start, psp_alloc_fw, psp_stage_fw, psp_free_fw
 
 # sdma before gfx: psp loads their firmware in this order
 INITSW_FUNCS = [gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw]
-
-def pci_disable_aspm(pci_dev:PCIDevice) -> int: # the pcie capability
-  # L1 across retimers makes reads oscillate to 0xffffffff; power on defaults it enabled. Clearing the GPU endpoint
-  # alone suffices: L1 only engages when both ends of the link enable it.
-  cap, seen = pci_dev.read_config(pci.PCI_CAPABILITY_LIST, 1) & 0xfc, set() # bound the walk: a dead link can return 0xff pointers forever
-  while cap and cap not in seen and pci_dev.read_config(cap + pci.PCI_CAP_LIST_ID, 1) != pci.PCI_CAP_ID_EXP:
-    seen.add(cap)
-    cap = pci_dev.read_config(cap + pci.PCI_CAP_LIST_NEXT, 1) & 0xfc
-  if not cap or cap in seen: return 0
-  pci_dev.write_config_flush(cap + pci.PCI_EXP_LNKCTL, pci_dev.read_config(cap + pci.PCI_EXP_LNKCTL, 2) & ~pci.PCI_EXP_LNKCTL_ASPMC, 2)
-  return cap
 
 def read_vram(adev, addr:int, size:int) -> bytes: # through the mm index window of a small bar
   dwords = []
@@ -89,33 +79,22 @@ def am_discovery(adev):
   max_aid = max((k >> 2 for k in adev.regs_offset[am.SDMA0_HWIP]), default=0)
   adev.aids = [0] + [aid for aid in range(1, max_aid + 1) if sum(1 << (i & 3) for i in live_sdma if i >> 2 == aid) in {0xf, 0x3, 0xc}]
 
-def am_init_sw(pci_dev:PCIDevice) -> SimpleNamespace:
-  adev = SimpleNamespace(pci_dev=pci_dev, devfmt=pci_dev.pcibus, device=to_function_name(f"am_{pci_dev.pcibus}"), smi_dev=False, is_booting=True,
-                         host=getattr(pci_dev, "host", None) or host_of(), errors={}, fw_descs=[])
-  pci_dev.reset_lock()
+def am_view(mem:UOp, fmt:str): return cast(Buffer, Compiled.link_bufs[mem.arg.name]).host.view(fmt=fmt) # python's view of a buffer of the link
+
+def am_init_sw(pci_dev:PCIDev) -> SimpleNamespace:
+  adev = SimpleNamespace(pci_dev=pci_dev, devfmt=pci_dev.name, device=f"am_{pci_dev.name}", smi_dev=False, is_booting=True,
+                         host=pci_dev.cfg.device, errors={}, fw_descs=[])
 
   # The state the programs and python share
-  state = Compiled.link_bufs[to_name(adev.device, "am_state")] = Buffer(adev.host, 10 * 4, options=BufferSpec(nolru=True), preallocate=True)
-  cfg_fd, cfg_base = pci_dev.region()
+  state = Compiled.link_bufs[to_name(adev.device, "am_state")] = Buffer(adev.host, 6 * 4, options=BufferSpec(nolru=True), preallocate=True)
   adev.state = state.host.view(fmt='I')
-  for word in range(10): adev.state[word] = word == RESET and getenv("AM_RESET", 0) == 1
-  state.host.view(CFG_FD * 4, 4, fmt='i')[0], state.host.view(CFG_BASE * 4, 8, fmt='q')[0] = cfg_fd.fd, cfg_base
+  for word in range(6): adev.state[word] = word == RESET and getenv("AM_RESET", 0) == 1
 
-  if hasattr(pci_dev, "bars"): # a gpu no os sets up: its host does, the bars are what it found
-    bars = Compiled.link_bufs[to_name(adev.device, "am_bars")] = Buffer(adev.host, 96, options=BufferSpec(nolru=True), initial_value=bytes(96))
-    am_run(adev, pci_setup)
-    pci_dev.bars = list(zip((words:=bars.host.view(fmt='Q')[:12])[::2], words[1::2]))
-
-  adev.pcie_cap = pci_disable_aspm(pci_dev)
-  adev.vram, adev.doorbell64, adev.mmio = pci_dev.map_bar(0), pci_dev.map_bar(2, fmt='Q'), pci_dev.map_bar(5, fmt='I')
+  adev.pcie_cap = am_run(adev, pci_disable_aspm)
+  adev.vram, adev.doorbell64, adev.mmio = am_view(pci_dev.bars[0], 'B'), am_view(pci_dev.bars[2], 'Q'), am_view(pci_dev.bars[5], 'I')
   assert not adev.mmio[am.mmRCC_IOV_FUNC_IDENTIFIER] & 1, "a VF is not supported"
   am_discovery(adev)
   adev.soc = import_soc(adev.gc_ver)
-
-  # Links of the programs: vram and mmio
-  for name in ("vram", "mmio"):
-    Compiled.link_bufs[to_name(adev.device, f"am_{name}")] = Buffer(adev.host, getattr(adev, name).nbytes,
-                                                                     options=BufferSpec(external_ptr=getattr(adev, name).addr, nolru=True))
 
   # Memory manager, then the sw of the ip blocks
   adev.mm = MemoryManager(adev, adev.vram_size - adev.reserved_vram_size, boot_size=(3 << 20), pt_t=gmc_pt, va_shifts=[12, 21, 30, 39], va_bits=48,
@@ -135,7 +114,7 @@ def am_init_sw(pci_dev:PCIDevice) -> SimpleNamespace:
 # all blocks that are initialized only during the initial AM boot.
 # To determine if the GPU is in the third state, AM uses regSCRATCH_REG7 as a flag.
 # To determine if the previous AM session finalized correctly, AM uses regSCRATCH_REG6 as a flag.
-def am_init(pci_dev:PCIDevice) -> SimpleNamespace:
+def am_init(pci_dev:PCIDev) -> SimpleNamespace:
   adev = am_init_sw(pci_dev)
   am_run(adev, am_boot_state)
   for fn, *args in am_boot_steps(adev, bool(adev.state[PARTIAL])):
@@ -147,15 +126,12 @@ def am_init(pci_dev:PCIDevice) -> SimpleNamespace:
   psp_free_fw(adev)
   adev.mm.on_range_mapped = lambda: am_run(adev, gmc_flush_tlb)
   adev.is_booting = False
-  if hasattr(pci_dev, "usb"): pci_dev.usb.unload() # the boot's programs go, the 8051's code ram is the runtime's
-  pci_dev.reset_lock(False)
   if DEBUG >= 2: print(f"am {adev.devfmt}: boot done")
   return adev
 
 def am_fini(adev):
   if DEBUG >= 2: print(f"am {adev.devfmt}: Finalizing")
   ih_interrupt_handler(adev)
-  if hasattr(adev.pci_dev, "usb"): adev.pci_dev.usb.unload() # nothing runs after it: the runtime's programs go too
   am_run(adev, am_fini_hw)
 
 def am_recover(adev, force=False) -> bool:
@@ -167,9 +143,9 @@ def am_recover(adev, force=False) -> bool:
   return True
 
 class AM2Dev: # what ops_amd reads of an am device, booted and driven by am2's programs
-  def __init__(self, pci_dev:PCIDevice):
+  def __init__(self, pci_dev:PCIDev):
     self.adev = adev = am_init(pci_dev)
-    self.mm, self.ip_ver, self.gc_info, self.doorbell64, self.is_vf = adev.mm, adev.ip_ver, adev.gc_info, adev.doorbell64, False
+    self.mm, self.ip_ver, self.gc_info, self.vram, self.doorbell64, self.is_vf = adev.mm, adev.ip_ver, adev.gc_info, adev.vram, adev.doorbell64, False
     self.gfx = SimpleNamespace(xccs=adev.xccs, setup_ring=lambda *args: am_run(adev, gfx_setup_ring, *args))
     self.sdma = SimpleNamespace(setup_ring=lambda *args: am_run(adev, sdma_setup_ring, *args))
     self.ih = SimpleNamespace(interrupt_handler=lambda: ih_interrupt_handler(adev))

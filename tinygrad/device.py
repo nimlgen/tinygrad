@@ -8,7 +8,7 @@ from tinygrad.helpers import Context, ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_e
 from tinygrad.helpers import select_by_name, select_first_inited, DEV, TracingKey, size_to_str, pluralize, unwrap, is_numpy_ndarray
 from tinygrad.helpers import cpu_profile, perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple
 from tinygrad.dtype import dtypes
-from tinygrad.runtime.support.memory import MMIOInterface
+from tinygrad.runtime.support.memory import MMIOInterface, NodeMMIOInterface
 from tinygrad.renderer import Renderer, Compiler, TinyELF
 from tinygrad.uop.ops import PatternMatcher
 
@@ -302,20 +302,29 @@ class Allocator(Generic[DeviceType]):
   def _unmap(self, mb): pass  # default no-op; override if _map allocates iface-side state
   def _offset(self, buf, size:int, offset:int): raise NotImplementedError("need offset")
 
+@dataclass(frozen=True)
+class Node: # a cpu that is not this machine: it runs the programs we load, the map of its memory is ours
+  load: Callable[[bytes, str, tuple[tuple[str, int], ...]], int] # a program and the addresses of what it calls, gives its address
+  unload: Callable[[], None] # every program goes
+  alloc: Callable[[int], int]
+  free: Callable[[int, int], None]
+  read: Callable[[int, int], bytes]
+  write: Callable[[int, bytes], None]
+
 class HostAllocator(Allocator):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     if options.external_ptr is not None: view, meta = self._view(options.external_ptr, size), None
-    elif (remote:=getattr(self.dev, "remote", None)) is not None: view, meta = remote.alloc_sysmem(size)
+    elif self.dev.node is not None: view, meta = self._view(self.dev.node.alloc(size), size), None
     else: view = self._view(mv_address(meta:=mmap.mmap(-1, size, access=mmap.ACCESS_WRITE)), size)
     return BufferStorage(view.addr, meta, view)
 
   def _free(self, storage:BufferStorage, options:BufferSpec):
-    if (remote:=getattr(self.dev, "remote", None)) is not None:
+    if self.dev.node is not None:
       self.dev.synchronize()
-      remote.free_sysmem(storage.host)
+      self.dev.node.free(storage.host.addr, storage.host.nbytes)
 
   def _view(self, addr:int, size:int) -> MMIOInterface:
-    return remote.cpu_view(addr, size) if (remote:=getattr(self.dev, "remote", None)) is not None else MMIOInterface(addr, size, fmt='B')
+    return NodeMMIOInterface(self.dev.node, addr, size) if self.dev.node is not None else MMIOInterface(addr, size, fmt='B')
 
   def _copyin(self, dest:int, src:memoryview):
     self.dev.synchronize()
@@ -324,8 +333,7 @@ class HostAllocator(Allocator):
     self.dev.synchronize()
     with cpu_profile(f"{self.dev.device} -> TINY", f"{self.dev.device}:COPY"): dest[:] = self._view(src, dest.nbytes)[:]
   def _map(self, buf:Buffer) -> BufferStorage:
-    theirs, mine = getattr(buf.host, "dev", None), getattr(self.dev, "remote", None)
-    if getattr(theirs, "host", None) != getattr(mine, "host", None): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
+    if getattr(buf.host, "node", None) is not self.dev.node: raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
     return BufferStorage(buf.host.addr)
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
@@ -346,6 +354,8 @@ def select_renderer(t:Target) -> Renderer:
   return select_first_inited(candidates, f"No renderer for {t.device} is available", None, t)
 
 class Compiled:
+  node:Node|None = None
+  unloads = 0 # the times the nodes dropped their programs: what was linked before links again
   ifaces:list[Callable] = []
   renderers:list[type[Renderer]] = []
   profile_events:list[ProfileEvent] = [ProfileDeviceEvent("CPU")] # NOTE: CPU is the default device.

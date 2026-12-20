@@ -1,14 +1,16 @@
 import ctypes, struct, functools, itertools, subprocess, tempfile, pathlib, re
+from dataclasses import dataclass, field
 from typing import cast, Callable
-from tinygrad.runtime.autogen import libusb, libc
-from tinygrad.helpers import DEBUG, to_mv, round_up, ceildiv, to_tuple, unwrap
+from tinygrad.runtime.autogen import libusb, libc, pci
+from tinygrad.helpers import DEBUG, to_mv, round_up, ceildiv, to_tuple, unwrap, to_function_name
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import AxisType, KernelInfo, UOp, UPat, Ops, PatternMatcher, uopfunc, graph_rewrite
-from tinygrad.device import Buffer, BufferSpec, Compiled, Device, is_iface_usb, host_of
+from tinygrad.device import Buffer, BufferSpec, Compiled, Device, Node, is_iface_usb, host_of
 from tinygrad.codegen import to_program
 from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, to_name, get_time_ms, layout_args, get_call_kernel_args
 from tinygrad.codegen.compile import lower_call
-from tinygrad.runtime.support.memory import MMIOInterface, BumpAllocator, TLSFAllocator, RemoteMMIOInterface
+from tinygrad.runtime.support.memory import TLSFAllocator
+from tinygrad.runtime.support.system import PCIDev, pci_dev, host_run, RCFG, WCFG
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.compiler_cpu import SDCC
 
@@ -77,97 +79,164 @@ class USB3:
     if self._transferred.value != n: raise RuntimeError(f"bulk {'IN' if length else 'OUT'} short: {self._transferred.value}/{n} bytes")
     return self._bulk_mv[:length]
 
-class CustomASM24Controller:
-  def __init__(self, usb:USB3, device:str):
-    self.usb, self.device = usb, device
+@dataclass
+class ASM24: # the controller: its 8051 runs the programs we link and load into its code ram, the map of its memory is ours
+  usb: USB3
+  device: str
+  exports: dict[str, int] # what its programs link against: the firmware's libc, the code ram is theirs from where the libc ends
+  link: Buffer # its 8051's runs and its gpu's copies, a failed run is the gpu's error
+  bufs: TLSFAllocator = field(default_factory=lambda: TLSFAllocator(0x3000, base=0x1000))
+  data: int = 0x4000 # static values of programs, up to the external stack at 0x5C00
+  loaded: dict[tuple[bytes, str, tuple[tuple[str, int], ...]], tuple[int, int]] = field(default_factory=dict) # programs in the code ram, their end
+  cells: dict[tuple[str, int], int] = field(default_factory=dict) # the addresses of the buffers of the link on devices, they stay
 
-    if (ltssm:=self.xfer_read(None, 0xB450, 1)[0]) != 0x78: raise RuntimeError(f"PCIe link not up (LTSSM=0x{ltssm:02X}), custom firmware not ready")
-    # what its programs link against: the firmware's libc, its code ram is theirs from where the libc ends
-    text = b''.join(bytes(self.usb.control(0xF6, off, length=0xFF)) for off in range(0, 1020, 0xFF)).rstrip(b'\0').decode()
-    self.exports = {n: int(a, 16) for n, a in (kv.split("=") for kv in text.split())}
-    self.bufs, self.code = TLSFAllocator(0x3000, base=0x1000), BumpAllocator(0x10000 - (code:=self.exports["code"]), base=code, wrap=False)
-    self.data = BumpAllocator(0x1C00, base=0x4000, wrap=False) # static values of programs, up to the external stack at 0x5C00
-    self.loaded = dict[tuple[bytes, str, tuple[tuple[str, int], ...]], int]() # programs in the code ram
-    self.cells = dict[tuple[str, int], int]() # the addresses of the buffers of the link on devices, they stay
-    # its link: its 8051's runs and its gpu's copies, a failed run is the gpu's error
-    words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
-    self.link = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words)
+def asm24_read(ctrl:ASM24, at:int, n:int) -> bytes|memoryview: # its xdata is below 64 KB: 0xE4. the gpu's memory at its pcie address: 0xF0, bulk in
+  if at < 0x10000: return b''.join(bytes(ctrl.usb.control(0xE4, at + off, length=min(0xFF, n - off))) for off in range(0, n, 0xFF))
+  assert n % 4 == 0 and at % 4 == 0, f"pcie reads are whole dwords, got {at=:#x} {n=}"
+  ctrl.usb.control(0xF0, 0x0F20, 2, struct.pack('<QI', at, n // 4), 5000)
+  return ctrl.usb.bulk(length=n, timeout=30000)
 
-  # the 8051 runs the programs we link and load into its code ram. the map of its memory is ours
-  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
-    return self.cpu_view(self.bufs.alloc(size), size), []
-  def free_sysmem(self, view:MMIOInterface): self.bufs.free(view.addr)
-  def cpu_view(self, addr:int, size:int) -> MMIOInterface: return RemoteMMIOInterface(self, None, addr, size)
+def asm24_write(ctrl:ASM24, at:int, data:bytes): # its xdata: 0xF4, the sram's window 0xF2. the gpu's memory: 0xF0 then bulk out
+  if at == 0xf000: # the sram in whole sectors
+    ctrl.usb.control(0xF2, value=ceildiv(len(data), 512), index=ceildiv(len(data), 0x4000) << 8)
+    ctrl.usb.bulk(data.ljust(round_up(len(data), 512), b'\0'))
+  elif at < 0x10000:
+    for off in range(0, len(data), 512): ctrl.usb.control(0xF4, at + off, 0, data[off:off+512])
+  else:
+    assert len(data) % 4 == 0 and at % 4 == 0, f"pcie writes are whole dwords, got {at=:#x} n={len(data)}"
+    for off in range(0, len(data), STREAM):
+      ctrl.usb.control(0xF0, 0x0F60, 1, struct.pack('<QI', at + off, len(chunk:=data[off:off+STREAM]) // 4), 5000)
+      ctrl.usb.bulk(chunk)
 
-  def link_sym(self, sym:str) -> int: # a buffer of the link is at its address here, a cell holds its address on a device
-    from tinygrad.engine.realize import LinkCtx, resolve_extern
-    name, _, dev = sym.partition("__")
-    buf = resolve_extern(LinkCtx([]), UOp.extern((1,), dtypes.uint8, self.device, name))
-    if not dev: return buf.getaddr(self.device).val
-    if (cell:=self.cells.get((sym, val:=buf.getaddr(bytes.fromhex(dev).decode()).val))) is None:
-      self.xfer_write(None, cell:=self.cells.setdefault((sym, val), self.bufs.alloc(8)), struct.pack('<Q', val))
-    return cell
+def asm24_sym(ctrl:ASM24, sym:str) -> int: # a buffer of the link is at its address here, a cell holds its address on a device
+  from tinygrad.engine.realize import LinkCtx, resolve_extern
+  name, _, dev = sym.partition("__")
+  buf = resolve_extern(LinkCtx([]), UOp.extern((1,), dtypes.uint8, ctrl.device, name))
+  if not dev: return buf.getaddr(ctrl.device).val
+  if (cell:=ctrl.cells.get((sym, val:=buf.getaddr(bytes.fromhex(dev).decode()).val))) is None:
+    asm24_write(ctrl, cell:=ctrl.cells.setdefault((sym, val), ctrl.bufs.alloc(8)), struct.pack('<Q', val))
+  return cell
 
-  def unload(self): # every program goes: the boot's once it is done, and the programs of this node that tinygrad keeps
-    from tinygrad.engine.realize import runtime_cache
-    self.code.ptr, self.data.ptr = 0, 0
-    self.loaded.clear()
-    for k in [k for k in runtime_cache if k[1] == self.device]: del runtime_cache[k]
+def asm24_load(ctrl:ASM24, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int: # linked at the end of the code and data, then loaded
+  links += tuple((f"L_{s}", asm24_sym(ctrl, s)) for s in sorted(set(re.findall(r"S _L_(\w+) Ref", lib.decode(errors="ignore")))))
+  if (prg:=ctrl.loaded.get(key:=(lib, name, links))) is not None: return prg[0] # programs of the same code load once
+  code = max([end for _, end in ctrl.loaded.values()], default=ctrl.exports["code"])
+  known = {**ctrl.exports, **{f"_{n}": a for n, a in links}}
+  syms = [f"-Wl-g{n}={a:#x}" for n, a in known.items() if f"S {n} Ref".encode() in lib] # the linker refuses a symbol nobody uses
+  locs = ["--code-loc", hex(code), "--xram-loc", hex(ctrl.data), "--xram-size", "0x5C00", "--data-loc", "0x43", "--iram-size", "0x80", "-Wl-bBSEG=2"]
+  with tempfile.TemporaryDirectory() as d:
+    pathlib.Path(d, "p.rel").write_bytes(lib)
+    pathlib.Path(d, "p.lst").touch()
+    ret = subprocess.run([*SDCC, "--nostdlib", *locs, *syms, "p.rel"], cwd=d, capture_output=True, text=True)
+    if "Insufficient ROM" in ret.stdout + ret.stderr: raise MemoryError(f"8051 code ram is full: {name} does not fit at {code:#x}")
+    if ret.returncode or "?ASlink" in ret.stdout: raise RuntimeError(f"8051 link of {name} failed: {ret.stdout}{ret.stderr}")
+    ihx, sym = (pathlib.Path(d, f"p.{ext}").read_text() for ext in ("ihx", "map"))
 
-  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int: # linked at the end of its code and data, then loaded
-    links += tuple((f"L_{s}", self.link_sym(s)) for s in sorted(set(re.findall(r"S _L_(\w+) Ref", lib.decode(errors="ignore")))))
-    if (addr:=self.loaded.get(key:=(lib, name, links))) is not None: return addr # programs of the same code load once
-    code, data = self.code.base + self.code.ptr, self.data.base + self.data.ptr
-    known = {**self.exports, **{f"_{n}": a for n, a in links}}
-    syms = [f"-Wl-g{n}={a:#x}" for n, a in known.items() if f"S {n} Ref".encode() in lib] # the linker refuses a symbol nobody uses
-    locs = ["--code-loc", hex(code), "--xram-loc", hex(data), "--xram-size", hex(self.data.base + self.data.size), "--data-loc", "0x43",
-            "--iram-size", "0x80", "-Wl-bBSEG=2", *syms]
-    with tempfile.TemporaryDirectory() as d:
-      pathlib.Path(d, "p.rel").write_bytes(lib)
-      pathlib.Path(d, "p.lst").touch()
-      ret = subprocess.run([*SDCC, "--nostdlib", *locs, "p.rel"], cwd=d, capture_output=True, text=True)
-      if ret.returncode or "?ASlink" in ret.stdout: raise RuntimeError(f"8051 link of {name} failed: {ret.stdout}{ret.stderr}")
-      ihx, sym = (pathlib.Path(d, f"p.{ext}").read_text() for ext in ("ihx", "map"))
-
-    # the image from its hex records, loaded 512 bytes a transfer
-    recs = [(int(line[3:7], 16) - code, bytes.fromhex(line[9:-2])) for line in ihx.splitlines() if line[7:9] == "00"]
-    image = bytearray(max(at + len(rec) for at, rec in recs))
-    for at, rec in recs: image[at:at + len(rec)] = rec
-    if DEBUG >= 2: print(f"8051 {name}: {len(image)} bytes of code at {code:#x}")
-    for off in range(0, len(image), 512): self.usb.control(0xF4, self.code.alloc(n:=len(image[off:off+512])), 1, image[off:off+n])
-    self.data.alloc(int(unwrap(re.search(r"C:\s+([0-9A-F]{8})\s+l_XSEG\s", sym)).group(1), 16))
-    self.loaded[key] = int(unwrap(re.search(rf"C:\s+([0-9A-F]{{8}})\s+_{name}\s", sym)).group(1), 16)
-    return self.loaded[key]
-
-  def run(self, fn:int, args:bytes) -> bytes: # a call of the firmware's with 0xF5, as its programs run. its args come back
-    self.usb.control(0xF5, fn, data=args, timeout=5000)
-    return bytes(self.usb.control(0xF5, length=len(args)))
-
-  def xfer_read(self, bar:int|None, at:int, n:int) -> bytes|memoryview: # the gpu's memory: 0xF0 then bulk in. its xdata: 0xE4
-    if bar is None: return b''.join(bytes(self.usb.control(0xE4, at + off, length=min(0xFF, n - off))) for off in range(0, n, 0xFF))
-    assert n % 4 == 0 and at % 4 == 0, f"pcie reads are whole dwords, got {at=:#x} {n=}"
-    self.usb.control(0xF0, 0x0F20, 2, struct.pack('<QI', at, n // 4), 5000)
-    return self.usb.bulk(length=n, timeout=30000)
-
-  def xfer_write(self, bar:int|None, at:int, data:bytes): # the gpu's memory: 0xF0 then bulk out. its xdata: 0xF4, the sram's window 0xF2
-    if bar is None and at == 0xf000: # the sram in whole sectors
-      self.usb.control(0xF2, value=ceildiv(len(data), 512), index=ceildiv(len(data), 0x4000) << 8)
-      self.usb.bulk(data.ljust(round_up(len(data), 512), b'\0'))
-    elif bar is None:
-      for off in range(0, len(data), 512): self.usb.control(0xF4, at + off, 0, data[off:off+512])
-    else:
-      assert len(data) % 4 == 0 and at % 4 == 0, f"pcie writes are whole dwords, got {at=:#x} n={len(data)}"
-      for off in range(0, len(data), STREAM):
-        self.usb.control(0xF0, 0x0F60, 1, struct.pack('<QI', at + off, len(chunk:=data[off:off+STREAM]) // 4), 5000)
-        self.usb.bulk(chunk)
+  # the image from its hex records, loaded 512 bytes a transfer
+  recs = [(int(line[3:7], 16) - code, bytes.fromhex(line[9:-2])) for line in ihx.splitlines() if line[7:9] == "00"]
+  image = bytearray(max(at + len(rec) for at, rec in recs))
+  for at, rec in recs: image[at:at + len(rec)] = rec
+  if DEBUG >= 2: print(f"8051 {name}: {len(image)} bytes of code at {code:#x}")
+  for off in range(0, len(image), 512): ctrl.usb.control(0xF4, code + off, 1, image[off:off+512])
+  ctrl.data += int(unwrap(re.search(r"C:\s+([0-9A-F]{8})\s+l_XSEG\s", sym)).group(1), 16)
+  ctrl.loaded[key] = (int(unwrap(re.search(rf"C:\s+([0-9A-F]{{8}})\s+_{name}\s", sym)).group(1), 16), code + len(image))
+  return ctrl.loaded[key][0]
 
 @functools.cache
-def asm24(pcibus:str) -> CustomASM24Controller: # one handle per controller: its gpu and its 8051 share it
-  ctrl = CustomASM24Controller(USB3(next(d for d, n in asm24_list() if n == pcibus)), f"CPU:{pcibus}")
-  Compiled.link_bufs[to_name(f"CPU:{pcibus}", "usb_host")] = ctrl.link
+def asm24(pcibus:str) -> ASM24: # one handle per controller: its gpu and its 8051 share it
+  usb = USB3(next(d for d, n in asm24_list() if n == pcibus))
+  if (ltssm:=usb.control(0xE4, 0xB450, length=1)[0]) != 0x78: raise RuntimeError(f"PCIe link not up (LTSSM=0x{ltssm:02X}), custom firmware not ready")
+  text = b''.join(bytes(usb.control(0xF6, off, length=0xFF)) for off in range(0, 1020, 0xFF)).rstrip(b'\0').decode()
+  words = struct.pack('2Q', *[ctypes.addressof(x.contents) for x in (usb.handle, USB3.ctx())]).ljust(HOST_SIZE, b'\0')
+  ctrl = ASM24(usb, f"CPU:{pcibus}", {n: int(a, 16) for n, a in (kv.split("=") for kv in text.split())},
+               Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=words))
+  Compiled.link_bufs[to_name(ctrl.device, "usb_host")] = ctrl.link
   return ctrl
 
+def asm24_unload(ctrl:ASM24): ctrl.loaded, ctrl.data = {}, 0x4000
+
+def asm24_node(ctrl:ASM24) -> Node:
+  load, unload, read, write = (functools.partial(fn, ctrl) for fn in (asm24_load, asm24_unload, asm24_read, asm24_write))
+  return Node(load, unload, ctrl.bufs.alloc, lambda addr, size: ctrl.bufs.free(addr), read, write)
+
 def asm24_list() -> list[tuple[c.POINTER[libusb.struct_libusb_device], str]]: return USB3.list_devices(0xADD1, 1) + USB3.list_devices(0x3801, 1)
+
+# what an os does for a gpu behind bridges. the 8051 has none: it runs this, and again after the gpu's reset
+def pci_for(dep:UOp, n:int, body:Callable[[UOp, UOp], UOp]) -> UOp: # body(dep, i) n times
+  i = UOp.range(n, next(UOp.unique_num), dtype=dtypes.int)
+  return dep.after(UOp(Ops.NOOP).after(body(dep.after(i), i)).end(i))
+
+@uopfunc
+def pci_setup(cfg:UOp, out:UOp, gpu_bus:int=4, mem_base:int=0x10000000, pref_mem_base:int=32 << 30) -> UOp: # out: address and size of each bar
+  def bridge(dep:UOp, bus:UOp) -> UOp: # the config offsets are the gpu's: its bridges are on the buses below
+    at = (bus - gpu_bus) * (1 << 24)
+    # All 3 values must be written at the same time.
+    dep = WCFG(dep, cfg, at + pci.PCI_PRIMARY_BUS, (bus.cast(dtypes.uint32) + 1) * 256 + (gpu_bus << 16), 4)
+
+    dep = WCFG(dep, cfg, at + pci.PCI_MEMORY_BASE, (mem_base >> 16) & 0xffff, 2)
+    dep = WCFG(dep, cfg, at + pci.PCI_MEMORY_LIMIT, 0xffff, 2)
+    dep = WCFG(dep, cfg, at + pci.PCI_PREF_MEMORY_BASE, (pref_mem_base >> 16) & 0xffff, 2)
+    dep = WCFG(dep, cfg, at + pci.PCI_PREF_MEMORY_LIMIT, 0xffff, 2)
+    dep = WCFG(dep, cfg, at + pci.PCI_PREF_BASE_UPPER32, pref_mem_base >> 32, 4)
+    dep = WCFG(dep, cfg, at + pci.PCI_PREF_LIMIT_UPPER32, 0xffffffff, 4)
+
+    return WCFG(dep, cfg, at + pci.PCI_COMMAND, pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, 1)
+  dep = pci_for(cfg, gpu_bus, bridge)
+
+  # resize bar 0: a bounded walk of the extended capabilities, it stays at 0 once it is over
+  cap_ptr, top = (UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG) for _ in range(2))
+  def ext_cap(dep:UOp, _) -> UOp:
+    cap = cap_ptr.after(dep).index(0).load()
+    dep, hdr = RCFG(dep, cfg, cap, 4)
+    def resize(dep:UOp) -> UOp: # the largest size it supports: the top bit of the sizes
+      dep, sizes = RCFG(dep, cfg, cap + 0x04, 4)
+      dep, ctrl = RCFG(dep, cfg, cap + 0x08, 4)
+      def bit(dep:UOp, i:UOp) -> UOp:
+        return top.after(dep).index(0).store(top.after(dep).index(0).load() + (sizes >> 5 >> i).ne(0).cast(dtypes.uint32))
+      dep = pci_for(dep.after(top.after(dep).index(0).store(0)), 27, bit)
+      return WCFG(dep, cfg, cap + 0x08, (ctrl & 0xffffe0ff) | (top.after(dep).index(0).load() << 8), 4)
+    dep = UOp.cond(cap.ne(0) & (hdr & 0xffff).eq(pci.PCI_EXT_CAP_ID_REBAR), resize, dep)
+    return cap_ptr.after(dep).index(0).store(cap.ne(0).where((hdr >> 20) & 0xffc, 0))
+  dep = pci_for(dep.after(cap_ptr.after(dep).index(0).store(0x100)), 48, ext_cap)
+
+  # the bars: the next address of memory and of prefetchable memory, in 2 MB. the upper half of a 64 bit bar is skipped
+  mem_space, skip = UOp.placeholder((2,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+  bases = [mem_space.after(dep).index(i).store(base >> 21) for i, base in enumerate((mem_base, pref_mem_base))]
+  dep = dep.after(*bases, skip.after(dep).index(0).store(0))
+  def bar(dep:UOp, i:UOp) -> UOp:
+    bar_off = i * 4 + pci.PCI_BASE_ADDRESS_0
+    dep, val = RCFG(dep, cfg, bar_off, 4)
+    bar_mem, bar_64 = ((val & pci.PCI_BASE_ADDRESS_MEM_PREFETCH) >> 3).cast(dtypes.int), (val & pci.PCI_BASE_ADDRESS_MEM_TYPE_64).ne(0)
+    is_bar = (val & pci.PCI_BASE_ADDRESS_SPACE).eq(pci.PCI_BASE_ADDRESS_SPACE_MEMORY) & skip.after(dep).index(0).load().eq(0)
+    def assign(dep:UOp) -> UOp:
+      dep, lo = RCFG(WCFG(dep, cfg, bar_off, 0xffffffff, 4), cfg, bar_off, 4)
+      dep, hi = RCFG(UOp.cond(bar_64, lambda dep: WCFG(dep, cfg, bar_off + 4, 0xffffffff, 4), dep), cfg, bar_off + 4, 4)
+
+      # the size in two words: 64 bits are costly on a small host
+      size_lo = ((lo & 0xfffffff0) ^ 0xffffffff) + 1
+      size_hi = bar_64.where((hi ^ 0xffffffff) + size_lo.eq(0).cast(dtypes.uint32), 0)
+
+      addr = mem_space.after(dep).index(bar_mem).load()
+      dep = WCFG(dep, cfg, bar_off, addr << 21, 4)
+      dep = UOp.cond(bar_64, lambda dep: WCFG(dep, cfg, bar_off + 4, addr >> 11, 4), dep)
+
+      dep = dep.after(*[out.after(dep).index(i * 4 + j).store(word) for j, word in enumerate((addr << 21, addr >> 11, size_lo, size_hi))])
+      return mem_space.after(dep).index(bar_mem).store(addr + (size_hi << 11) + (size_lo >> 21) + (size_lo & 0x1fffff).ne(0).cast(dtypes.uint32))
+    dep = UOp.cond(is_bar, assign, dep)
+    return skip.after(dep).index(0).store((is_bar & bar_64).cast(dtypes.uint32))
+  dep = pci_for(dep, 6, bar)
+
+  return WCFG(dep, cfg, pci.PCI_COMMAND, pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, 1).sink()
+
+def asm24_open(ctrl:ASM24) -> PCIDev: # the gpu of the controller: its config space is the firmware's pread and pwrite, at bus 4
+  name, values = to_function_name(ctrl.device[4:]), {"cfg": struct.pack('<2q', 0, 4 << 24), "out": bytes(96)}
+  bufs = {n: Buffer(ctrl.device, len(v), options=BufferSpec(nolru=True), initial_value=v) for n, v in values.items()}
+  Compiled.link_bufs |= {to_name(name, n): b for n, b in bufs.items()}
+  cfg, out = UOp.extern((2,), dtypes.int64, ctrl.device, to_name(name, "cfg")), UOp.extern((24,), dtypes.uint32, ctrl.device, to_name(name, "out"))
+  def setup(dep:UOp) -> UOp: return pci_setup(cfg.after(dep), out)
+  host_run(UOp.sink(setup(UOp(Ops.NOOP)), arg=KernelInfo("pci_open", optimized=True)).call())
+  words = bufs["out"].host.view(fmt='Q')[:12]
+  return pci_dev(name, cfg, {i: (addr, size) for i, (addr, size) in enumerate(zip(words[::2], words[1::2])) if size}, setup)
 
 # *****************
 # 1. placeholders
@@ -209,7 +278,8 @@ def usb_poke(link:UOp, addr:UOp, val:UOp) -> UOp: # a dword: 0xF5 runs the firmw
 def is_host(b:UOp) -> bool: return any(d.split(":")[0] not in HCQ_DEVS for d in to_tuple(b.device))
 def is_remote(b:UOp) -> bool:
   return (p:=b.storage_base).op in (Ops.PARAM, Ops.ALLOC, Ops.EXTERN) and p.device is not None and is_iface_usb(p.device)
-def usb_addr(b:UOp, idx:UOp, dt:DType) -> UOp: return b.getaddr("CPU") + (idx * dt.itemsize).cast(dtypes.uint64) # byte address of b[idx]
+def node_of(b:UOp) -> str: return d if (d:=to_tuple(b.device)[0]).startswith("CPU:") else host_of(d) # the 8051 that reaches it
+def usb_addr(b:UOp, idx:UOp, dt:DType) -> UOp: return b.getaddr(node_of(b)) + (idx * dt.itemsize).cast(dtypes.uint64) # byte address of b[idx]
 def usb_deps(b:UOp) -> tuple[UOp, ...]: # deps through views
   return (b.src[1:] if b.op is Ops.AFTER else ()) + (usb_deps(b.src[0]) if b.op in (Ops.BITCAST, Ops.SHRINK, Ops.AFTER) else ())
 # *****************
@@ -341,13 +411,13 @@ def usb_copy_rewriter(s:UOp, host_sides:list[Callable[[UOp], UOp]]) -> UOp|None:
 
   # host side, after the 8051's program
   def host_side(dep:UOp) -> UOp:
-    link, fence = usb_link(dev).after(dep), usb_fence(dev).getaddr("CPU")
+    link, fence = usb_link(dev).after(dep), usb_fence(dev).getaddr(host_of(dev))
     done = usb_begin(link, fence, link.index(2).load())
     for cin, run, table, k in runs:
       if run: done = usb_drain(link.after(done), fence, UOp.const(run + 1, dtypes.uint64)) # a run uses both halves
       live = UOp.range(link.after(done).index(5).load().eq(0).cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int) # no trips once failed
       loop, at = UOp.loop(next(UOp.unique_num), link, live), usb_stack(dtypes.int, 0)
-      i, word = at.after(loop).index(0).load(), fence if cin else usb_go(dev).getaddr("CPU")
+      i, word = at.after(loop).index(0).load(), fence if cin else usb_go(dev).getaddr(host_of(dev))
       sent = (usb_send if cin else usb_recv)(link.after(loop), table, i, UOp.const(run, dtypes.int), word, usb_stage(dev))
       done = at.after(sent).index(0).store(i + 1).backedge(loop, (i + 1 < k) & link.after(sent).index(5).load().eq(0)).end(live)
     return link.after(done).index(2).store(UOp.const(n, dtypes.uint64))
@@ -362,7 +432,7 @@ Compiled.pm_prep = PatternMatcher([(UPat(Ops.STORE).call(UPat(name="dst"), UPat(
 def is_node(dev:str) -> bool: return dev.startswith("CPU:usb:")
 
 def tlp_addr(b:UOp, idx:UOp, dt:DType) -> UOp: # a constant offset goes in the address arg: batches share their program
-  return (b.shrink(((idx.arg, idx.arg + 1),)).getaddr("CPU") if idx.op is Ops.CONST else usb_addr(b, idx, dt)).after(*usb_deps(b))
+  return (b.shrink(((idx.arg, idx.arg + 1),)).getaddr(node_of(b)) if idx.op is Ops.CONST else usb_addr(b, idx, dt)).after(*usb_deps(b))
 
 def tlp_store(b:UOp, idx:UOp, v:UOp) -> UOp: # dword by dword
   if idx.op is Ops.STACK:
@@ -444,8 +514,8 @@ def usb_reset(dev):
 
 def setup_usb_rules(dev): # placeholders the gpu owns
   xfers = [libusb.libusb_alloc_transfer(0).contents for _ in range(2)]
-  for t in xfers: t.dev_handle, t.endpoint, t.type, t.timeout = dev.iface.pci_dev.usb.usb.handle, 0x02, libusb.LIBUSB_TRANSFER_TYPE_BULK, 10000
-  host = dev.iface.pci_dev.usb.link
+  for t in xfers: t.dev_handle, t.endpoint, t.type, t.timeout = dev.iface.usb.usb.handle, 0x02, libusb.LIBUSB_TRANSFER_TYPE_BULK, 10000
+  host = dev.iface.usb.link
   host.host.view(24, 16)[:] = struct.pack('2Q', *map(ctypes.addressof, xfers))
   go = Buffer(dev.device, 4, options=BufferSpec(uncached=True, cpu_access=True, nolru=True), initial_value=bytes(4), allocator=dev.allocator)
   Compiled.link_bufs |= {to_name(dev.device, n): b for n, b in (("usb_host", host), ("usb_go", go), ("usb_asm24", dev.iface.ctrl))}

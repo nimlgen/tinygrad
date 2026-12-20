@@ -1,12 +1,14 @@
 from __future__ import annotations
-import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket, enum, itertools, json
+import os, mmap, array, functools, ctypes, ctypes.util, select, contextlib, dataclasses, sys, struct, socket
 import fcntl
-from types import SimpleNamespace
-from tinygrad.device import BufferStorage, Buffer, Device
-from tinygrad.helpers import round_up, getenv, OSX, temp, DEBUG, pluralize, DEV
+from typing import Callable
+from tinygrad.device import BufferStorage, Buffer, BufferSpec, Device, Compiled
+from tinygrad.helpers import round_up, getenv, OSX, temp, pluralize, DEV, to_name
+from tinygrad.dtype import dtypes, AddrSpace as UAddrSpace
+from tinygrad.uop.ops import UOp, Ops, uopfunc
+from tinygrad.codegen.hcq2 import ccall
 from tinygrad.runtime.autogen import libc, vfio
-from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, MMIOInterface, TLSFAllocator, MemoryManager, RemoteMMIOInterface
-from tinygrad.runtime.support.usb import asm24
+from tinygrad.runtime.support.memory import VirtMapping, AddrSpace, MMIOInterface, TLSFAllocator, MemoryManager
 
 def filter_visible_devices(devs, device):
   assert (v:=getenv("HCQ_VISIBLE_DEVICES", "")) == "", f"HCQ_VISIBLE_DEVICES={v} is deprecated, use DEV={DEV.target(device, indices=v)} instead"
@@ -139,7 +141,6 @@ class _System:
 
   @functools.cache
   def list_devices(self, vendor:int, devices:tuple[tuple[int, tuple[int, ...]], ...], base_class:int|None=None):
-    if getenv("REMOTE", ""): return RemotePCIDevice.scan(vendor, devices, base_class)
     return [(PCIDevice, x) for x in System.pci_scan_bus(vendor, devices, base_class)]
 
   def pci_probe_device(self, device:str, dev_id:int, vendor:int, devices:tuple[tuple[int, tuple[int, ...]], ...], base_class:int|None=None):
@@ -233,34 +234,13 @@ class PCIDevice:
     try: FileIOInterface(rpath, os.O_RDWR).write(str(int(FileIOInterface(rpath, os.O_RDONLY).read(), 16).bit_length() - 1))
     except OSError as e: raise RuntimeError(f"Cannot resize BAR {bar_idx}: {e}. Ensure the resizable BAR option is enabled.") from e
 
-class USBPCIDevice(PCIDevice):
-  def __init__(self, devpref:str, dev, pcibus):
-    self.pcibus = pcibus
-    self.lock_fd = System.flock_acquire(f"{devpref.lower()}_{pcibus.lower()}.lock")
-    self.usb, self.host = asm24(pcibus), f"CPU:{pcibus}" # the controller's 8051 is the gpu's host
-    if DEBUG >= 1: print(f"am {self.pcibus}: product string: {self.usb.usb.product!r}")
-    self.bars = list[tuple[int, int]]() # address and size: no os sets them up, the gpu's driver does on its host
-
-  def cfg(self, off:int, size:int, val:int|None=None) -> int: # the firmware's config call, the gpu is at bus 4
-    return struct.unpack_from('<I', self.usb.run(0x1C, struct.pack('<QQHB', (4 << 24) | off, val or 0, 0x04 if val is None else 0x44, size)), 8)[0]
-  def read_config(self, offset:int, size:int): return self.cfg(offset, size)
-  def write_config(self, offset:int, value:int, size:int): self.cfg(offset, size, value)
-  def region(self, idx=0): return SimpleNamespace(fd=-1), 4 << 24 # type: ignore[override] # the host's config reads go to bus 4
-
-  def bar_info(self, bar_idx:int) -> tuple[int, int]: return self.bars[bar_idx]  # type: ignore[override]
-  def bar_size(self, bar_idx:int) -> int: return self.bars[bar_idx][1]
-  def map_bar(self, bar, off=0, addr=0, size=None, fmt='B'):
-    return RemoteMMIOInterface(self.usb, bar, self.bar_info(bar)[0] + off, size or self.bar_info(bar)[1], fmt)
-  def resize_bar(self, bar_idx:int): pass # already resized
-  def reset_lock(self, lock=True): pass # the controller's flock is the lock
-
 @dataclasses.dataclass
 class PCIAllocationMeta: mapping:VirtMapping; has_cpu_mapping:bool; hMemory:int=0 # noqa: E702
 
 class PCIIfaceBase:
   @property
   def host(self) -> str|None: return getattr(self.pci_dev, "host", None)
-  def is_bar_small(self) -> bool: return self.pci_dev.bar_size(self.vram_bar) == (256 << 20)
+  def is_bar_small(self) -> bool: return self.dev_impl.vram.nbytes == (256 << 20)
 
   def __init__(self, dev, dev_id, vendor, devices:tuple[tuple[int, tuple[int, ...]], ...], vram_bar, va_start, va_size,
                dev_impl_t, base_class:int|None=None):
@@ -284,13 +264,13 @@ class PCIIfaceBase:
       return BufferStorage(vaddr, PCIAllocationMeta(mapping, has_cpu_mapping=True, hMemory=paddrs[0]), memview)
 
     mapping = self.dev_impl.mm.valloc(size:=round_up(size, 0x1000), uncached=uncached, contiguous=cpu_access, zero=zero)
-    barview = self.pci_dev.map_bar(bar=self.vram_bar, off=mapping.paddrs[0][0], size=mapping.size) if cpu_access else None
+    barview = self.dev_impl.vram.view(mapping.paddrs[0][0], mapping.size) if cpu_access else None
     return BufferStorage(mapping.va_addr, PCIAllocationMeta(mapping, cpu_access, hMemory=mapping.paddrs[0][0]), barview)
 
   def free(self, storage:BufferStorage):
-    if storage.meta.mapping.aspace is AddrSpace.PHYS: self.dev_impl.mm.vfree(storage.meta.mapping)
-    elif hasattr(self.pci_dev, "vfio_dev"): System.vfio_unmap(storage.meta.hMemory, storage.meta.mapping.size)
-    if storage.meta.has_cpu_mapping and type(storage.host) is MMIOInterface: FileIOInterface.munmap(storage.host.addr, storage.host.nbytes)
+    if storage.meta.mapping.aspace is AddrSpace.PHYS: return self.dev_impl.mm.vfree(storage.meta.mapping)
+    if hasattr(self.pci_dev, "vfio_dev"): System.vfio_unmap(storage.meta.hMemory, storage.meta.mapping.size)
+    FileIOInterface.munmap(storage.host.addr, storage.host.nbytes)
 
   def unmap(self, mapping:BufferStorage):
     self.dev_impl.mm.unmap_range(*mapping.meta[:2])
@@ -308,7 +288,8 @@ class PCIIfaceBase:
 
   def map(self, b:Buffer) -> BufferStorage:
     if (host:=b.device.split(":")[0] in {"CPU", "PYTHON", "NPY"}):
-      if getattr(getattr(b.host, "dev", None), "host", None) != self.host: raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
+      on_host = getattr(b.host, "node", None) is Device[self.host or "CPU"].node
+      if not on_host: raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
       if b._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
       lo, size = b._buf, round_up(b.nbytes, 0x1000)
       if not self.dev_impl.mm.va_base <= lo < lo + size <= self.dev_impl.mm.va_base + (1 << self.dev_impl.mm.va_bits):
@@ -327,89 +308,39 @@ class PCIIfaceBase:
     self.dev_impl.mm.map_range(lo, size, paddrs, aspace=aspace, snooped=snooped, uncached=uncached)
     return BufferStorage(lo, (lo, size, paddrs[0][0] if host and hasattr(self.pci_dev, "vfio_dev") else None))
 
-# *** Remote PCI: memory and program execution on extra/remote/serve.py
+# *** a pci device as its host sees it: what a driver's programs are written against
 
-class RemoteCmd(enum.IntEnum):
-  PROBE,MAP_BAR,MAP_SYSMEM_FD,CFG_READ,CFG_WRITE,RESET,MMIO_READ,MMIO_WRITE,MAP_SYSMEM,SYSMEM_READ,SYSMEM_WRITE,RESIZE_BAR,PING = range(13)
-  LOAD_PROG,EXEC_PROG,UNMAP_SYSMEM = range(13, 16)
+@dataclasses.dataclass(frozen=True)
+class PCIDev:
+  name: str
+  cfg: UOp # on its host: the fd of its config space and its offset in it
+  bars: dict[int, UOp] # volatile buffers of its host
+  setup: Callable[[UOp], UOp] = lambda dep: dep # what its host does again once the device was reset
 
-REMOTE_REQ, REMOTE_RESP = '<BIIQQQ', '<BQQ' # (cmd, dev, bar, arg0, arg1, arg2) and (status, resp0, resp1)
+def pci_dev(name:str, cfg:UOp, bars:dict[int, tuple[int, int]], setup:Callable[[UOp], UOp]=lambda dep: dep) -> PCIDev: # bars: address and size
+  mem = {i: UOp.extern((size,), dtypes.uint8, cfg.device, to_name(name, f"bar{i}")) for i, (_, size) in bars.items()}
+  for i, (addr, size) in bars.items():
+    Compiled.link_bufs[mem[i].arg.name] = Buffer(cfg.device, size, options=BufferSpec(external_ptr=addr, nolru=True), preallocate=True)
+  return PCIDev(name, cfg, {i: u.replace(arg=dataclasses.replace(u.arg, volatile=True)) for i, u in mem.items()}, setup)
 
-class RemotePCIDevice(PCIDevice):
-  @staticmethod
-  def connect(host:str, port:int) -> socket.socket: return RemotePCIDevice._connect(socket.gethostbyname(host), port)
-  @staticmethod
-  @functools.cache
-  def _connect(host:str, port:int) -> socket.socket:
-    sock = socket.create_connection((host, port), timeout=getenv("REMOTE_TIMEOUT", 60))
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF): sock.setsockopt(socket.SOL_SOCKET, opt, 64 << 20)
-    return sock
+def host_run(call:UOp): # a function of a host, run there now
+  from tinygrad.engine.realize import run_linear, link_linear
+  from tinygrad.codegen.compile import compile_linear
+  run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True)), update_stats=False)
 
-  @staticmethod
-  def scan(vendor:int, devices:tuple[tuple[int, tuple[int, ...]], ...], base_class:int|None):
-    payload, ret = array.array('I', itertools.chain.from_iterable((m, d) for m, ds in devices for d in ds)).tobytes(), list[tuple]()
-    for r in [r.strip() for r in getenv("REMOTE", "").split(",") if r.strip()]:
-      if r == "local": ret += [(PCIDevice, d) for d in System.pci_scan_bus(vendor, devices, base_class)]
-      else:
-        host, port = r.split(":")[0], int(r.split(":")[1]) if ":" in r else 6667
-        sock = RemotePCIDevice.connect(host, port)
-        n, _, _ = RemotePCIDevice._rpc(sock, RemoteCmd.PROBE, base_class or 0, len(payload), vendor, payload=payload)
-        data = RemotePCIDevice._recvall(sock, n)
-        ret += [(functools.partial(RemotePCIDevice, sock=sock), f"remote:{host}:{port}:{d}") for d in data.decode().split()]
-    return ret
+@uopfunc
+def pci_cfg(cfg:UOp, fn, off:UOp, val:UOp, size:UOp, out:UOp) -> UOp: # out is the word of the config space, pwrite writes val
+  out = out.after(out.index(0).store(val))
+  fd, base = cfg.index(0).load().cast(dtypes.int32), cfg.index(1).load()
+  return ccall(fn, fd, out.index(0), size.cast(dtypes.uint64), base + off.cast(dtypes.int64)).sink()
 
-  @staticmethod
-  def _recvall(sock:socket.socket, n:int) -> bytes:
-    data = bytearray()
-    while len(data) < n:
-      if not (chunk:=sock.recv(n - len(data))): raise ConnectionError("remote connection closed")
-      data += chunk
-    return bytes(data)
-  @staticmethod
-  def _post(sock:socket.socket, cmd:RemoteCmd, *args:int, dev:int=0, bar:int=0, payload:bytes|memoryview=b''):
-    sock.sendall(struct.pack(REMOTE_REQ, cmd, dev, bar, *(*args, 0, 0, 0)[:3]))
-    if len(payload): sock.sendall(payload)
-  @staticmethod
-  def _rpc(sock:socket.socket, cmd:RemoteCmd, *args:int, dev:int=0, bar:int=0, payload:bytes|memoryview=b'',
-           readout_size:int=0) -> tuple[int, int, bytes]:
-    RemotePCIDevice._post(sock, cmd, *args, dev=dev, bar=bar, payload=payload)
-    status, r0, r1 = struct.unpack(REMOTE_RESP, RemotePCIDevice._recvall(sock, struct.calcsize(REMOTE_RESP)))
-    if status: raise RuntimeError(f"remote {cmd.name} failed: {RemotePCIDevice._recvall(sock, r0).decode()}")
-    return r0, r1, RemotePCIDevice._recvall(sock, readout_size)
+def RCFG(dep:UOp, cfg:UOp, off:UOp|int, size:UOp|int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the config space, after dep
+  word = UOp.placeholder((1,), dtypes.uint32, addrspace=UAddrSpace.REG)
+  args = (UOp.const(off, dtypes.int32), UOp.const(val, dtypes.uint32), UOp.const(size, dtypes.uint8)) # narrow: a call is cheap on a small host
+  dep = dep.after(pci_cfg(cfg.after(dep), fn, *args, word.index(0), name=f"pci_{fn.__name__}")) # a name each: they share no program
+  return dep, word.after(dep).index(0).load()
 
-  def __init__(self, devpref:str, pcibus:str, sock:socket.socket):
-    self.sock, self.pcibus, self.dev_id, self.irq_poller = sock, pcibus, int(pcibus.split(':')[-1]), None
-    self.host = "CPU:%s:%d" % sock.getpeername()[:2]
-
-  def rpc(self, cmd:RemoteCmd, *args:int, bar:int=0, payload:bytes|memoryview=b'', readout_size:int=0) -> tuple[int, int, bytes]:
-    return RemotePCIDevice._rpc(self.sock, cmd, *args, dev=self.dev_id, bar=bar, payload=payload, readout_size=readout_size)
-  def load_prog(self, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int:
-    return self.rpc(RemoteCmd.LOAD_PROG, len(lib), len(ids:=json.dumps(dict(links)).encode()), payload=lib + ids)[0]
-
-  def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
-    n, _, _ = self.rpc(RemoteCmd.MAP_SYSMEM, round_up(size, mmap.PAGESIZE), int(contiguous), vaddr)
-    host_va, *paddrs = struct.unpack(f'<{n // 8}Q', self._recvall(self.sock, n))
-    return self.cpu_view(host_va, size), paddrs
-  def free_sysmem(self, view:MMIOInterface): self.rpc(RemoteCmd.UNMAP_SYSMEM, view.addr, view.nbytes)
-  def cpu_view(self, addr:int, size:int) -> MMIOInterface: return RemoteMMIOInterface(self, None, addr, size)
-  def xfer_read(self, bar:int|None, at:int, n:int) -> bytes: # reads are round trips, writes are posted in order
-    return self.rpc(RemoteCmd.SYSMEM_READ if bar is None else RemoteCmd.MMIO_READ, at, n, bar=bar or 0, readout_size=n)[2]
-  def xfer_write(self, bar:int|None, at:int, data:bytes):
-    self._post(self.sock, RemoteCmd.SYSMEM_WRITE if bar is None else RemoteCmd.MMIO_WRITE, at, len(data), dev=self.dev_id, bar=bar or 0, payload=data)
-  def reset_lock(self, lock=True): pass # no local lock for a remote device
-  def reset(self): self.rpc(RemoteCmd.RESET)
-  def read_config(self, offset:int, size:int): return self.rpc(RemoteCmd.CFG_READ, offset, size)[0]
-  def write_config(self, offset:int, value:int, size:int): self.rpc(RemoteCmd.CFG_WRITE, offset, size, value)
-  def resize_bar(self, bar_idx:int): self.rpc(RemoteCmd.RESIZE_BAR, bar=bar_idx)
-  @functools.cache
-  def _bar(self, bar:int) -> tuple[int, int, int]: # paddr, size, the node's address of the whole bar
-    paddr, size, data = self.rpc(RemoteCmd.MAP_BAR, bar=bar, readout_size=8)
-    return paddr, size, struct.unpack('<Q', data)[0]
-  def bar_info(self, bar_idx:int) -> tuple[int, int]: return self._bar(bar_idx)[:2]  # type: ignore[override]
-  def bar_size(self, bar_idx:int) -> int: return self._bar(bar_idx)[1]
-  def map_bar(self, bar:int, off:int=0, addr:int=0, size:int|None=None, fmt='B') -> MMIOInterface:
-    _, sz, host_va = self._bar(bar)
-    return RemoteMMIOInterface(self, bar, host_va + off, size or (sz - off), fmt, off=off)
+def WCFG(dep:UOp, cfg:UOp, off:UOp|int, val:UOp|int, size:UOp|int) -> UOp: # read back to flush
+  return RCFG(RCFG(dep, cfg, off, size, libc.pwrite, val)[0], cfg, off, size)[0]
 
 if DEV.interface.startswith("MOCK"): from test.mockgpu.mockgpu import MockFileIOInterface as FileIOInterface  # noqa: F401 # pylint: disable=unused-import
