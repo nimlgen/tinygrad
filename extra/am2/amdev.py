@@ -8,7 +8,7 @@ from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.amd import AMDReg, import_asic_regs, import_soc
 from tinygrad.runtime.support.memory import MemoryManager
 from tinygrad.runtime.support.system import PCIDevice
-from extra.am2.ip import FAULT, RESET, PARTIAL, CFG_FD, CFG_BASE, am_run, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
+from extra.am2.ip import FAULT, RESET, PARTIAL, CFG_FD, CFG_BASE, am_run, pci_setup, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
 from extra.am2.ip import gfx_setup_ring, sdma_setup_ring
 from extra.am2.ip import gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw, am_fini_hw, am_recover_hw
 from extra.am2.ip import am_boot_state, am_boot_steps, psp_start, psp_alloc_fw, psp_stage_fw, psp_free_fw
@@ -93,21 +93,29 @@ def am_init_sw(pci_dev:PCIDevice) -> SimpleNamespace:
   adev = SimpleNamespace(pci_dev=pci_dev, devfmt=pci_dev.pcibus, device=to_function_name(f"am_{pci_dev.pcibus}"), smi_dev=False, is_booting=True,
                          host=getattr(pci_dev, "host", None) or host_of(), errors={}, fw_descs=[])
   pci_dev.reset_lock()
+
+  # The state the programs and python share
+  state = Compiled.link_bufs[to_name(adev.device, "am_state")] = Buffer(adev.host, 10 * 4, options=BufferSpec(nolru=True), preallocate=True)
+  cfg_fd, cfg_base = pci_dev.region()
+  adev.state = state.host.view(fmt='I')
+  for word in range(10): adev.state[word] = word == RESET and getenv("AM_RESET", 0) == 1
+  state.host.view(CFG_FD * 4, 4, fmt='i')[0], state.host.view(CFG_BASE * 4, 8, fmt='q')[0] = cfg_fd.fd, cfg_base
+
+  if hasattr(pci_dev, "bars"): # a gpu no os sets up: its host does, the bars are what it found
+    bars = Compiled.link_bufs[to_name(adev.device, "am_bars")] = Buffer(adev.host, 96, options=BufferSpec(nolru=True), initial_value=bytes(96))
+    am_run(adev, pci_setup)
+    pci_dev.bars = list(zip((words:=bars.host.view(fmt='Q')[:12])[::2], words[1::2]))
+
   adev.pcie_cap = pci_disable_aspm(pci_dev)
   adev.vram, adev.doorbell64, adev.mmio = pci_dev.map_bar(0), pci_dev.map_bar(2, fmt='Q'), pci_dev.map_bar(5, fmt='I')
   assert not adev.mmio[am.mmRCC_IOV_FUNC_IDENTIFIER] & 1, "a VF is not supported"
   am_discovery(adev)
   adev.soc = import_soc(adev.gc_ver)
 
-  # Links of the programs: am_state, vram and mmio
-  state = Compiled.link_bufs[to_name(adev.device, "am_state")] = Buffer(adev.host, 10 * 4, options=BufferSpec(nolru=True), preallocate=True)
+  # Links of the programs: vram and mmio
   for name in ("vram", "mmio"):
     Compiled.link_bufs[to_name(adev.device, f"am_{name}")] = Buffer(adev.host, getattr(adev, name).nbytes,
                                                                      options=BufferSpec(external_ptr=getattr(adev, name).addr, nolru=True))
-  cfg_fd, cfg_base = pci_dev.region()
-  adev.state = state.host.view(fmt='I')
-  for word in range(10): adev.state[word] = word == RESET and getenv("AM_RESET", 0) == 1
-  state.host.view(CFG_FD * 4, 4, fmt='i')[0], state.host.view(CFG_BASE * 4, 8, fmt='q')[0] = cfg_fd.fd, cfg_base
 
   # Memory manager, then the sw of the ip blocks
   adev.mm = MemoryManager(adev, adev.vram_size - adev.reserved_vram_size, boot_size=(3 << 20), pt_t=gmc_pt, va_shifts=[12, 21, 30, 39], va_bits=48,

@@ -239,8 +239,7 @@ class USBPCIDevice(PCIDevice):
     self.lock_fd = System.flock_acquire(f"{devpref.lower()}_{pcibus.lower()}.lock")
     self.usb, self.host = asm24(pcibus), f"CPU:{pcibus}" # the controller's 8051 is the gpu's host
     if DEBUG >= 1: print(f"am {self.pcibus}: product string: {self.usb.usb.product!r}")
-    bars = struct.unpack('<12Q', self.usb.run(self.usb.exports["_pci_setup"], bytes(96))) # its firmware sets up the bridges and the bars
-    self._bar_info = list(zip(bars[::2], bars[1::2]))
+    self.bars = list[tuple[int, int]]() # address and size: no os sets them up, the gpu's driver does on its host
 
   def cfg(self, off:int, size:int, val:int|None=None) -> int: # the firmware's config call, the gpu is at bus 4
     return struct.unpack_from('<I', self.usb.run(0x1C, struct.pack('<QQHB', (4 << 24) | off, val or 0, 0x04 if val is None else 0x44, size)), 8)[0]
@@ -248,8 +247,8 @@ class USBPCIDevice(PCIDevice):
   def write_config(self, offset:int, value:int, size:int): self.cfg(offset, size, value)
   def region(self, idx=0): return SimpleNamespace(fd=-1), 4 << 24 # type: ignore[override] # the host's config reads go to bus 4
 
-  def bar_info(self, bar_idx:int) -> tuple[int, int]: return self._bar_info[bar_idx]  # type: ignore[override]
-  def bar_size(self, bar_idx:int) -> int: return self._bar_info[bar_idx][1]
+  def bar_info(self, bar_idx:int) -> tuple[int, int]: return self.bars[bar_idx]  # type: ignore[override]
+  def bar_size(self, bar_idx:int) -> int: return self.bars[bar_idx][1]
   def map_bar(self, bar, off=0, addr=0, size=None, fmt='B'):
     return RemoteMMIOInterface(self.usb, bar, self.bar_info(bar)[0] + off, size or self.bar_info(bar)[1], fmt)
   def resize_bar(self, bar_idx:int): pass # already resized
