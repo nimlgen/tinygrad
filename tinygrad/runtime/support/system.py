@@ -16,6 +16,9 @@ def filter_visible_devices(devs, device):
   else: ids = [int(x) for x in idstr.split(',') if x.strip()]
   assert all(x < len(devs) for x in ids), f"invalid visibility filter: {ids} ({pluralize('device', len(devs))} available)"
   return [devs[x] for x in ids] if ids else devs
+def visible_device(devs, device:str, dev_id:int): # the one of the visible ones that the user asked for, and how many there are
+  if dev_id < len(ds:=filter_visible_devices(devs, device)): return ds[dev_id], len(ds)
+  raise RuntimeError(f"{device}:{dev_id} does not exist ({pluralize('device', len(ds))} available)")
 
 class FileIOInterface:
   def __init__(self, path:str="", flags:int=os.O_RDONLY, fd:int|None=None):
@@ -141,9 +144,7 @@ class _System:
 
   @functools.cache
   def pci_probe_device(self, device:str, dev_id:int, vendor:int, devices:tuple[tuple[int, tuple[int, ...]], ...], base_class:int|None=None):
-    try: pcibus = (ds:=filter_visible_devices(self.pci_scan_bus(vendor, devices, base_class), device))[dev_id]
-    except IndexError: raise RuntimeError(f"{device}:{dev_id} does not exist ({pluralize('device', len(ds))} available)")
-    return PCIDevice(device[:2], pcibus)
+    return PCIDevice(device[:2], visible_device(self.pci_scan_bus(vendor, devices, base_class), device, dev_id)[0])
 
   def flock_acquire(self, name:str) -> int:
     os.umask(0) # Set umask to 0 to allow creating files with 0666 permissions
@@ -399,3 +400,25 @@ def WCFG(dep:UOp, cfg:UOp, off:UOp|int, val:UOp|int, size:UOp|int) -> UOp: # rea
   return RCFG(RCFG(dep, cfg, off, size, libc.pwrite, val)[0], cfg, off, size)[0]
 
 if DEV.interface.startswith("MOCK"): from test.mockgpu.mockgpu import MockFileIOInterface as FileIOInterface  # noqa: F401 # pylint: disable=unused-import
+
+# *** the iface of a pci device on a cpu that is not this machine: in front of a device's pci iface, its driver is one that is programs
+
+class REMOTEIfaceBase(PCIIfaceBase):
+  @property
+  def host(self) -> str: return self.pci_dev.cfg.device
+  def is_bar_small(self) -> bool: return self.dev_impl.vram.nbytes == (256 << 20)
+
+  def __init__(self, dev, dev_id, vendor:int, devices:tuple[int, ...], dev_impl_t): # pylint: disable=super-init-not-called
+    self.dev, (self.pci_dev, self.count) = dev, self.open(dev_id, vendor, devices)
+    self.dev_impl = dev_impl_t(self.pci_dev)
+
+  def open(self, dev_id:int, vendor:int, devices:tuple[int, ...]) -> tuple[PCIDev, int]: # on the node of REMOTE=host:port
+    pcibus, count = visible_device(pci_list(host:=f"CPU:{getenv('REMOTE', '')}", vendor, devices), self.dev.__class__.__name__[:-6], dev_id)
+    return pci_open(host, pcibus), count
+
+  def alloc(self, size:int, host=False, uncached=False, cpu_access=False, contiguous=False, force_devmem=False, zero=False,
+            **kwargs) -> BufferStorage: # everything, even host-style signals, lives in vram: a view of it is its host's view of the bar
+    size, cpu_access = round_up(size, (2 << 20) if size >= (8 << 20) else 0x1000), cpu_access or host
+    mapping = self.dev_impl.mm.valloc(size, uncached=uncached, contiguous=cpu_access, zero=zero)
+    view = self.dev_impl.vram.view(mapping.paddrs[0][0], mapping.size) if cpu_access else None
+    return BufferStorage(mapping.va_addr, PCIAllocationMeta(mapping, cpu_access, hMemory=mapping.paddrs[0][0]), view)

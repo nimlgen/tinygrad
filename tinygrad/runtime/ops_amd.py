@@ -7,15 +7,15 @@ from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, 
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes, DType
 from tinygrad.helpers import getenv, round_up, data64_le, PROFILE, ProfileEvent, lo32, prod, colored
-from tinygrad.helpers import ceildiv, pluralize, ContextVar, VIZ, DEV
+from tinygrad.helpers import ceildiv, ContextVar, VIZ, DEV
 from tinygrad.renderer.cstyle import HIPRenderer, HIPCCRenderer
 from tinygrad.renderer.llvmir import AMDLLVMRenderer
 from tinygrad.runtime.autogen import kfd, hsa, amdgpu_kd, amdgpu_drm, libc
 from tinygrad.runtime.autogen.am import am, pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import MMIOInterface, NodeMMIOInterface, AddrSpace
-from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, MAP_FIXED, MAP_NORESERVE
-from tinygrad.runtime.support.system import PCIDev, PCIAllocationMeta, pci_list, pci_open
+from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, visible_device, PCIIfaceBase, MAP_FIXED, MAP_NORESERVE
+from tinygrad.runtime.support.system import PCIDev, REMOTEIfaceBase
 from tinygrad.runtime.support.am.amdev import AMDev, AMMemoryManager
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
 from tinygrad.runtime.support.usb import asm24, asm24_list, asm24_open, setup_usb_rules, usb_reset
@@ -785,37 +785,17 @@ class USBAllocator(AMDAllocator): # the host program reads another device's memo
   def map(self, buf:Buffer) -> BufferStorage: return BufferStorage(buf.host.addr)
   def _unmap(self, mapping:BufferStorage): pass
 
-class REMOTEIface(PCIIface): # a gpu on a cpu that is not this machine, here the node of REMOTE=host:port: am2's programs boot and drive it there
-  @property
-  def host(self) -> str: return self.pci_dev.cfg.device
-  def is_bar_small(self) -> bool: return self.dev_impl.vram.nbytes == (256 << 20)
-
+class REMOTEIface(REMOTEIfaceBase, PCIIface): # am2 is the driver that is programs
   def __init__(self, dev, dev_id): # pylint: disable=super-init-not-called
-    self.dev, (self.pci_dev, self.count) = dev, self.open(dev_id)
     from extra.am2.amdev import AM2Dev
-    self.dev_impl = AM2Dev(self.pci_dev)
+    REMOTEIfaceBase.__init__(self, dev, dev_id, 0x1002, tuple(i for v in self.pci_ids.values() for i in v), AM2Dev)
     self._compute_props()
 
-  def open(self, dev_id:int) -> tuple[PCIDev, int]:
-    gpus = filter_visible_devices(pci_list(host:=f"CPU:{getenv('REMOTE', '')}", 0x1002, tuple(i for v in self.pci_ids.values() for i in v)), "AMD")
-    if dev_id >= len(gpus): raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(gpus))} available)")
-    return pci_open(host, gpus[dev_id]), len(gpus)
-
-  def alloc(self, size:int, host=False, uncached=False, cpu_access=False, contiguous=False, force_devmem=False, zero=False,
-            **kwargs) -> BufferStorage: # everything, even host-style signals, lives in vram: a view of it is its host's view of the bar
-    size, cpu_access = round_up(size, (2 << 20) if size >= (8 << 20) else 0x1000), cpu_access or host
-    mapping = self.dev_impl.mm.valloc(size, uncached=uncached, contiguous=cpu_access, zero=zero)
-    view = self.dev_impl.vram.view(mapping.paddrs[0][0], mapping.size) if cpu_access else None
-    return BufferStorage(mapping.va_addr, PCIAllocationMeta(mapping, cpu_access, hMemory=mapping.paddrs[0][0]), view)
-
-  def sleep(self, timeout): pass
-
 class USBIface(REMOTEIface): # the gpu of a usb controller: its 8051 is its host
-  def open(self, dev_id:int) -> tuple[PCIDev, int]:
-    if dev_id >= len(visible:=filter_visible_devices(asm24_list(), "AMD")):
-      raise RuntimeError(f"AMD:{dev_id} does not exist ({pluralize('device', len(visible))} available)")
-    self.usb = asm24(visible[dev_id][1])
-    return asm24_open(self.usb), len(visible)
+  def open(self, dev_id:int, vendor:int, devices:tuple[int, ...]) -> tuple[PCIDev, int]:
+    (_, pcibus), count = visible_device(asm24_list(), "AMD", dev_id)
+    self.usb = asm24(pcibus)
+    return asm24_open(self.usb), count
 
   @functools.cached_property
   def ctrl(self) -> Buffer:

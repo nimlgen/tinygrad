@@ -149,6 +149,8 @@ class AM2Dev: # what ops_amd reads of an am device, booted and driven by am2's p
     self.gfx = SimpleNamespace(xccs=adev.xccs, setup_ring=lambda *args: am_run(adev, gfx_setup_ring, *args))
     self.sdma = SimpleNamespace(setup_ring=lambda *args: am_run(adev, sdma_setup_ring, *args))
     self.ih = SimpleNamespace(interrupt_handler=lambda: ih_interrupt_handler(adev))
+  @property
+  def is_err_state(self) -> bool: return bool(self.adev.state[FAULT])
   def is_hive(self) -> bool: return self.adev.is_hive
   def paddr2xgmi(self, paddr:int) -> int: return self.adev.paddr_base + paddr
   def recover(self, force=False) -> bool: return am_recover(self.adev, force)
