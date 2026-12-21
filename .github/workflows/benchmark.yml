@@ -579,5 +579,6 @@ jobs:
         trap 'kill $!' EXIT
         sleep 1
         DEBUG=2 PYTHONPATH=. DEV=REMOTE+AMD REMOTE=127.0.0.1:6482 AM_RESET=1 python3 test/test_tiny.py
+        DEBUG=2 PYTHONPATH=. DEV=REMOTE+AMD AM_RESET=1 python3 test/test_tiny.py
     - name: Run process replay tests
       uses: ./.github/actions/process-replay

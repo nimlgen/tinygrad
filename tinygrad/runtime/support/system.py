@@ -401,7 +401,7 @@ def WCFG(dep:UOp, cfg:UOp, off:UOp|int, val:UOp|int, size:UOp|int) -> UOp: # rea
 
 if DEV.interface.startswith("MOCK"): from test.mockgpu.mockgpu import MockFileIOInterface as FileIOInterface  # noqa: F401 # pylint: disable=unused-import
 
-# *** the iface of a pci device on a cpu that is not this machine: in front of a device's pci iface, its driver is one that is programs
+# *** the iface of a pci device whose driver is programs on its host: a node, or this machine. in front of the device's pci iface
 
 class REMOTEIfaceBase(PCIIfaceBase):
   @property
@@ -409,11 +409,13 @@ class REMOTEIfaceBase(PCIIfaceBase):
   def is_bar_small(self) -> bool: return self.dev_impl.vram.nbytes == (256 << 20)
 
   def __init__(self, dev, dev_id, vendor:int, devices:tuple[int, ...], dev_impl_t): # pylint: disable=super-init-not-called
-    self.dev, (self.pci_dev, self.count) = dev, self.open(dev_id, vendor, devices)
+    self.dev = dev
+    self.pci_dev, self.count = self.open(dev_id, vendor, devices)
     self.dev_impl = dev_impl_t(self.pci_dev)
 
-  def open(self, dev_id:int, vendor:int, devices:tuple[int, ...]) -> tuple[PCIDev, int]: # on the node of REMOTE=host:port
-    pcibus, count = visible_device(pci_list(host:=f"CPU:{getenv('REMOTE', '')}", vendor, devices), self.dev.__class__.__name__[:-6], dev_id)
+  def open(self, dev_id:int, vendor:int, devices:tuple[int, ...]) -> tuple[PCIDev, int]: # on the node of REMOTE=host:port, or on this machine
+    host = f"CPU:{remote}" if (remote:=getenv("REMOTE", "")) else "CPU"
+    pcibus, count = visible_device(pci_list(host, vendor, devices), self.dev.__class__.__name__[:-6], dev_id)
     return pci_open(host, pcibus), count
 
   def alloc(self, size:int, host=False, uncached=False, cpu_access=False, contiguous=False, force_devmem=False, zero=False,

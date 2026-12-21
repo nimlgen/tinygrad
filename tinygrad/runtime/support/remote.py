@@ -40,7 +40,10 @@ def serve_sym(node:Serve, name:str) -> int: # the node's libc, by its dlsym
   return node.syms[name]
 
 def serve_read(node:Serve, addr:int, n:int) -> bytes: return serve_turn(node, "send", node.link[CONN], addr, n, 0, reply=n)
-def serve_write(node:Serve, addr:int, data:bytes): serve_turn(node, "recv", node.link[CONN], addr, len(data), socket.MSG_WAITALL, tail=data)
+def serve_write(node:Serve, addr:int, data:bytes):
+  # a word rides in the turn and is one store: a recv to a register is the kernel's copy, a byte at a time
+  if len(data) <= 8: serve_turn(node, "memcpy", addr, node.link[CODE] + CALL, len(data), data=data)
+  else: serve_turn(node, "recv", node.link[CONN], addr, len(data), socket.MSG_WAITALL, tail=data)
 
 def serve_load(node:Serve, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int:
   image = jit_loader(lib, base=(addr:=node.link[CODE] + node.loaded), link_syms=lambda sym: dict(links).get(sym) or serve_sym(node, sym))
