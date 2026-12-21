@@ -254,7 +254,14 @@ def _amd_program_image(dev:str, lib:bytes) -> tuple[AMDProgramData, bytes]:
 # the device: am boots the gpu of a pci device, its memory is planned here
 
 class AMDAllocator(Allocator['AMDDevice']):
+  unmapped = False
+
+  def _forget_unmapped(self): # the gpu still knows what was unmapped: it forgets all of it at once, before an address is mapped again
+    if self.unmapped: am_run(self.dev.adev, gmc_flush_tlb)
+    self.unmapped = False
+
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage: # all of it is vram: what the cpu has of it is a view of the bar
+    self._forget_unmapped()
     cpu_access = options.host or options.cpu_access or not self.dev.props["copy"]
     # Align size to huge pages for large allocations, otherwise the unaligned tail falls back to 4KB pages, increasing TLB pressure.
     size = round_up(size, (2 << 20) if size >= (8 << 20) else (4 << 10))
@@ -264,17 +271,18 @@ class AMDAllocator(Allocator['AMDDevice']):
   def _free(self, storage:BufferStorage, options:BufferSpec):
     self.dev.synchronize()
     vm_free(self.dev.adev.vm, storage.buf, storage.meta)
-    am_run(self.dev.adev, gmc_flush_tlb)
+    self.unmapped = True
 
   def _map(self, buf:Buffer) -> BufferStorage: # host memory, where the cpu has it
     if buf._buf % 0x1000: raise RuntimeError("Host mapping requires a page-aligned address")
+    self._forget_unmapped()
     paddrs = [(paddr, 0x1000) for paddr in host_paddrs(buf._buf, round_up(buf.nbytes, 0x1000))]
     vm_map(self.dev.adev.vm, buf._buf, paddrs, system=True, uncached=True, snooped=True)
     return BufferStorage(buf._buf, len(paddrs) * 0x1000)
 
   def _unmap(self, mapping:BufferStorage):
     vm_unmap(self.dev.adev.vm, self.dev.adev.vm.root, 0, mapping.buf, mapping.meta)
-    am_run(self.dev.adev, gmc_flush_tlb)
+    self.unmapped = True
 
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
