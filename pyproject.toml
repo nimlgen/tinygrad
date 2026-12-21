@@ -39,6 +39,7 @@ packages = [
   'tinygrad.runtime.autogen.nv_regs',
   'tinygrad.runtime.support',
   'tinygrad.runtime.support.am',
+  'tinygrad.runtime.support.rdma',
   'tinygrad.runtime.support.nv',
   'tinygrad.uop',
   'tinygrad.viz',
