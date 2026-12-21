@@ -54,8 +54,9 @@ def benchmark(fxn:Callable, cb=None, **kwargs):
   if cb: cb(end-start)
   return [t.numpy().copy() for t in get_parameters(kwargs.get('output_buffers', output))]
 
-pm_retargetable = PatternMatcher([
-  (UPat(Ops.PROGRAM, src=(UPat(), UPat(), UPat(), UPat()), name="p"), lambda p: p.replace(src=p.src[:-1]) if p.arg.target.device == "CPU" else None)
+pm_retargetable = PatternMatcher([ # this machine's cpu programs compile again where they load. a usb gpu's 8051 is the same everywhere
+  (UPat(Ops.PROGRAM, src=(UPat(), UPat(), UPat(), UPat()), name="p"), lambda p:
+   p.replace(src=p.src[:-1]) if p.arg.target.device == "CPU" and p.arg.target.renderer != "SDCC" else None)
 ])
 
 def make_retargetable(jit): jit.captured._linear = graph_rewrite(jit.captured._linear, pm_retargetable, walk=True, enter_calls=True)
