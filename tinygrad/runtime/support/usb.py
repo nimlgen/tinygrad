@@ -475,8 +475,8 @@ def link_addr(ctx:str, x:UOp) -> UOp|None: # the address of a buffer of the link
   return symbol(f"(*(__xdata unsigned long long*)L_{view[0].arg.name}__{to_tuple(x.arg)[0].encode().hex()}+{view[1]}ull)")
 
 pm_link = PatternMatcher([ # top down: the calls first, then what is left of the buffers of the link is natives
-  (UPat(Ops.CALL, src=(UPat(Ops.SINK, name="fn"), UPat.var("ms"))), lambda ctx, fn, ms: # a divide is 2 ms on the 8051: its libc has the ms
-   UOp.native("get_time_ms").call(ms.index(0)) if fn.arg.name == "do_get_time_ms" else None),
+  # a divide is 2 ms on the 8051: its libc has the ms
+  (UPat.sink(arg=KernelInfo("do_get_time_ms")).call(UPat.var("ms")), lambda ctx, ms: UOp.native("get_time_ms").call(ms.index(0))),
   (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), link_args),
   (UPat(Ops.GETADDR, name="x"), link_addr),
   (UPat(Ops.EXTERN, name="x"), lambda ctx, x: UOp(Ops.REFPARAM, src=(x.src[0], symbol(f"L_{x.arg.name}")), arg=x.arg) if is_linked(x, ctx) else None),
