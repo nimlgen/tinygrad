@@ -25,16 +25,13 @@ class Serve:
   syms: dict[str, int]
   loaded: int = TURN
 
-def serve_recv(node:Serve, n:int) -> bytes:
-  if len(data:=node.sock.recv(n, socket.MSG_WAITALL)) != n: raise ConnectionError("the node closed the connection")
-  return data
-
 def serve_turn(node:Serve, fn:str, *args:int, data:bytes=b"", tail:bytes=b"", reply:int=0) -> bytes:
   # data is at CODE + CALL for the call, the call itself reads the tail and sends the reply: nothing else comes back
   turn = struct.pack("<7Q", serve_sym(node, fn), *args, *[0] * (6 - len(args))) + data
   node.sock.sendall(struct.pack("<Q", len(turn)) + turn)
   if tail: node.sock.sendall(tail)
-  return serve_recv(node, reply)
+  if len(got:=node.sock.recv(reply, socket.MSG_WAITALL)) != reply: raise ConnectionError("the node closed the connection")
+  return got
 
 def serve_sym(node:Serve, name:str) -> int: # the node's libc, by its dlsym
   if name not in node.syms:

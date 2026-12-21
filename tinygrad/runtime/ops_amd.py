@@ -791,7 +791,7 @@ class REMOTEIface(PCIIface): # a gpu on a cpu that is not this machine, here the
   def is_bar_small(self) -> bool: return self.dev_impl.vram.nbytes == (256 << 20)
 
   def __init__(self, dev, dev_id): # pylint: disable=super-init-not-called
-    self.dev, self.vram_bar, (self.pci_dev, self.count) = dev, 0, self.open(dev_id)
+    self.dev, (self.pci_dev, self.count) = dev, self.open(dev_id)
     from extra.am2.amdev import AM2Dev
     self.dev_impl = AM2Dev(self.pci_dev)
     self._compute_props()

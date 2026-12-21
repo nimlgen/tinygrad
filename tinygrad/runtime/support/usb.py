@@ -1,6 +1,6 @@
 import ctypes, struct, functools, itertools, subprocess, tempfile, pathlib, re
 from dataclasses import dataclass, field
-from typing import cast, Callable
+from typing import Callable
 from tinygrad.runtime.autogen import libusb, libc, pci
 from tinygrad.helpers import DEBUG, to_mv, round_up, ceildiv, to_tuple, unwrap, to_function_name
 from tinygrad.dtype import dtypes, DType, AddrSpace
@@ -15,10 +15,10 @@ from tinygrad.runtime.support import c
 from tinygrad.runtime.support.compiler_cpu import SDCC
 
 def alloc_cbuffer(sz:int) -> tuple[ctypes.Array, memoryview]: return (buf:=(ctypes.c_ubyte * sz)()), to_mv(ctypes.addressof(buf), sz)
-def checked(fn, msg=None):
+def checked(fn):
   @functools.wraps(fn)
   def wrapper(*args):
-    if (rc:=fn(*args)) < 0: raise RuntimeError(f"{msg or fn.__name__}: {ctypes.string_at(libusb.libusb_strerror(rc)).decode()}")
+    if (rc:=fn(*args)) < 0: raise RuntimeError(f"{fn.__name__}: {ctypes.string_at(libusb.libusb_strerror(rc)).decode()}")
     return rc
   return wrapper
 
@@ -53,8 +53,8 @@ class USB3:
     _desc = libusb.struct_libusb_device_descriptor()
     checked(libusb.libusb_get_device_descriptor)(libusb.libusb_get_device(self.handle), ctypes.byref(_desc))
     _ret = checked(libusb.libusb_get_string_descriptor_ascii)(self.handle, _desc.iProduct, _buf, 256)
-    self.product = bytes(_buf[:_ret]).decode("ascii", errors="replace")
-    assert self.product.startswith("custom") or self.product.startswith("AS2462")
+    product = bytes(_buf[:_ret]).decode("ascii", errors="replace")
+    assert product.startswith("custom") or product.startswith("AS2462")
 
     # Detach kernel driver if needed
     if checked(libusb.libusb_kernel_driver_active)(self.handle, 0):
@@ -274,15 +274,14 @@ def usb_poke(link:UOp, addr:UOp, val:UOp) -> UOp: # a dword: 0xF5 runs the firmw
   return usb_ctrl(link, 0x40, 0xF5, 0x16, 0, usb_stack(dtypes.uint64, addr, val.cast(dtypes.uint64), 0x10F60).index(0), 19, 5000).sink()
 
 # *****************
-# 3. lower
+# 3. whose memory, and where it is
 
 def is_host(b:UOp) -> bool: return any(d.split(":")[0] not in HCQ_DEVS for d in to_tuple(b.device))
-def is_remote(b:UOp) -> bool:
-  return (p:=b.storage_base).op in (Ops.PARAM, Ops.ALLOC, Ops.EXTERN) and p.device is not None and is_iface_usb(p.device)
 def node_of(b:UOp) -> str: return d if (d:=to_tuple(b.device)[0]).startswith("CPU:") else host_of(d) # the 8051 that reaches it
 def usb_addr(b:UOp, idx:UOp, dt:DType) -> UOp: return b.without_after.getaddr(node_of(b)) + (idx * dt.itemsize).cast(dtypes.uint64) # of b[idx]
 def usb_deps(b:UOp) -> tuple[UOp, ...]: # deps through views
   return (b.src[1:] if b.op is Ops.AFTER else ()) + (usb_deps(b.src[0]) if b.op in (Ops.BITCAST, Ops.SHRINK, Ops.AFTER) else ())
+
 # *****************
 # 4. copies
 
@@ -443,7 +442,8 @@ def tlp_store(b:UOp, idx:UOp, v:UOp) -> UOp: # dword by dword
   return UOp.native(f"tlp_w{v.dtype.itemsize}").call(tlp_addr(b, idx, v.dtype), v)
 
 def on_pcie(b:UOp) -> bool: # a usb gpu's memory, or the memory of the 8051's that is volatile: what python mapped of the gpu
-  return is_remote(b) or ((p:=b.storage_base).op in (Ops.PARAM, Ops.EXTERN) and is_node(p.device or "") and p.arg.volatile)
+  if (p:=b.storage_base).op not in (Ops.PARAM, Ops.ALLOC, Ops.EXTERN) or p.device is None: return False
+  return is_iface_usb(p.device) or (p.op is not Ops.ALLOC and is_node(p.device) and p.arg.volatile)
 
 def pcie_dst(dst:UOp) -> UOp: return usb_addr(b:=dst.src[0], dst.src[1], b.dtype).after(*usb_deps(b))
 
@@ -508,10 +508,10 @@ Compiled.pm_encode = PatternMatcher([(UPat.sink(arg=KernelInfo("cpu_compute_subm
   + Compiled.pm_encode
 
 # *****************
-# 7. bufferize
+# 7. the gpu's side: its placeholders, and their reset
 
 def usb_reset(dev):
-  host = cast(Buffer, Compiled.link_bufs[to_name(dev.device, "usb_host")])
+  host = dev.iface.usb.link
   for buf, off, n in ((dev.iface.ctrl, 0x800, 4), (dev.iface.ctrl, 0x5000, 0x80000), (host, 16, 8)): buf.host.view(off, n)[:] = bytes(n)
   for t in map(libusb.struct_libusb_transfer.from_address, host.host.view(fmt='Q')[3:5]): t.status = 0xff * (t.status == 0xff)
 

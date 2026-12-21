@@ -242,7 +242,7 @@ class PCIIfaceBase:
   def __init__(self, dev, dev_id, vendor, devices:tuple[tuple[int, tuple[int, ...]], ...], vram_bar, va_start, va_size,
                dev_impl_t, base_class:int|None=None):
     self.pci_dev = System.pci_probe_device(dn:=dev.__class__.__name__[:-6], dev_id, vendor, devices, base_class=base_class)
-    if self.host is None: System.reserve_va(va_start, va_size)
+    System.reserve_va(va_start, va_size)
     with contextlib.suppress(Exception): self.pci_dev.resize_bar(vram_bar)
     self.dev_impl = dev_impl_t(self.pci_dev)
     self.dev, self.vram_bar, self.count = dev, vram_bar, len(filter_visible_devices(System.pci_scan_bus(vendor, devices, base_class), dn))
@@ -312,7 +312,7 @@ class PCIDev:
   name: str
   cfg: UOp # on its host: the fd of its config space and its offset in it
   bars: dict[int, UOp] # volatile buffers of its host
-  setup: Callable[[UOp], UOp] = lambda dep: dep # what its host does again once the device was reset
+  setup: Callable[[UOp], UOp] # what its host does again once the device was reset
 
 def pci_dev(name:str, cfg:UOp, bars:dict[int, tuple[int, int]], setup:Callable[[UOp], UOp]=lambda dep: dep) -> PCIDev: # bars: address and size
   mem = {i: UOp.extern((size,), dtypes.uint8, cfg.device, to_name(name, f"bar{i}")) for i, (_, size) in bars.items()}
