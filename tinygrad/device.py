@@ -33,7 +33,8 @@ class _Device:
   def get_class(self, ix:str):
     base = (__package__ or __name__).split('.')[0]  # tinygrad
     x = ix.split(":")[0].lower()
-    return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.ops_{x}')) if (cname.lower() == x + "device")][0]
+    mod = f"extra.rtnext.ops_{x}" if getenv("RTNEXT") and x == "amd" else f"{base}.runtime.ops_{x}" # the next runtime, until it is the runtime
+    return [cls for cname, cls in inspect.getmembers(importlib.import_module(mod)) if (cname.lower() == x + "device")][0]
   @functools.cache  # this class is a singleton, pylint: disable=method-cache-max-size-none
   def __get_canonicalized_item(self, ix:str) -> Compiled:
     self._opened_devices[ix] = ret = self.get_class(ix)(ix)

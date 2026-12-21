@@ -1,32 +1,56 @@
 from __future__ import annotations
-import ctypes, dataclasses, functools, hashlib
-from types import SimpleNamespace
+import ctypes, dataclasses, functools, hashlib, collections
 from typing import Literal
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbits, round_up, getenv, to_name, fetch_fw, mv_address
+from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbits, round_up, getenv, fetch_fw, mv_address
 from tinygrad.runtime.autogen import libc, pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support import memory
 from tinygrad.runtime.support.amd import import_module
+from extra.rtnext.support.system import PCIDev
 from tinygrad.engine.realize import run_linear, link_linear
 from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch
 
 AM_DEBUG, VERSION = getenv("AM_DEBUG", 0), 0xA000000D
 
+# **** the device: what is known once it is opened. am_init_sw and the init_sw of the ip blocks add the rest
+
+@dataclasses.dataclass
+class AMDev:
+  pci_dev: PCIDev
+  st: UOp # the state its programs and python share
+  state: memory.MMIOInterface # what python has of it, and of the bars
+  vram: memory.MMIOInterface
+  doorbell64: memory.MMIOInterface
+  mmio: memory.MMIOInterface
+
+  # its row of CHIPS
+  ip_ver: dict[int, tuple[int, int, int]]
+  regs_offset: dict[int, dict[int, tuple[int, ...]]]
+  cus: int
+  ses: int
+  lds: int
+  scratch_slots: int
+  harvested: dict[int, set[int]] = dataclasses.field(default_factory=lambda: collections.defaultdict(set)) # dead instances of an ip block
+
+  errors: dict[str, Exception] = dataclasses.field(default_factory=dict) # what its programs can raise
+  fw_descs: list[tuple[list[int], memoryview]] = dataclasses.field(default_factory=list) # firmware psp loads
+
+IH_RING_SIZE, PSP_RING_SIZE = 256 << 10, 0x10000
+
 # **** state
 
 # the words of am_state: every access of a program is after it, python and the programs share them
-ERR, RET, TMR, PARTIAL, FAULT, RESET, CFG_FD, CFG_BASE = range(8)
+ERR, RET, TMR, PARTIAL, FAULT, RESET = range(6)
 
-def am_state(adev) -> UOp: return UOp.extern((8,), dtypes.uint64, adev.host, to_name(adev.device, "am_state"))
-def am_mem(adev, name:str) -> UOp: return UOp.extern((getattr(adev, name).nbytes,), dtypes.uint8, adev.host, to_name(adev.device, f"am_{name}"))
+def am_mem(adev, name:str) -> UOp: return adev.pci_dev.bars[{"vram": 0, "mmio": 5}[name]]
 def am_ok(st:UOp) -> UOp: return st.index(ERR).load().eq(0)
 def am_set(st:UOp, word:int, val:UOp|int) -> UOp: return st.after(st.index(word).store(UOp.const(val, dtypes.uint64)))
 
 def am_run(adev, fn, *args) -> int: # run a uopfunc of the gpu on the cpu it is on: raise its first error, or give its RET
-  call = UOp.sink(fn(am_state(adev), adev, *args), arg=KernelInfo(f"am_{fn.__name__}", optimized=True)).call()
+  call = UOp.sink(fn(adev.st, adev, *args), arg=KernelInfo(f"am_{fn.__name__}", optimized=True)).call()
   run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True)), update_stats=False)
   if (code:=adev.state[ERR]) == 0: return adev.state[RET]
   adev.state[ERR] = 0
@@ -60,14 +84,14 @@ def am_memcpy(st:UOp, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows:
 
 def am_sleep(st:UOp, s:float) -> UOp: return UOp.cond(am_ok(st), lambda st: ccall(libc.usleep, UOp.const(int(s * 1e6), dtypes.uint32).after(st)), st)
 
-def RCFG(st:UOp, off:int, size:int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the pci config space, pwrite writes val
-  word = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
+def RCFG(st:UOp, adev, off:int, size:int, fn=libc.pread, val:UOp|int=0) -> tuple[UOp, UOp]: # a word of the pci config space, pwrite writes val
+  word, fd = UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG), adev.pci_dev.cfg
   st = st.after(word.after(st).index(0).store(UOp.const(val, dtypes.uint32)))
-  fd, base = st.index(CFG_FD).load().cast(dtypes.int32), st.index(CFG_BASE).load().cast(dtypes.int64)
-  st = UOp.cond(am_ok(st), lambda st: ccall(fn, fd, word.after(st).index(0), UOp.const(size, dtypes.uint64), base + off), st)
+  st = UOp.cond(am_ok(st), lambda st: ccall(fn, fd, word.after(st).index(0), UOp.const(size, dtypes.uint64), UOp.const(off, dtypes.int64)), st)
   return st, word.after(st).index(0).load()
 
-def WCFG(st:UOp, off:int, val:UOp|int, size:int) -> UOp: return RCFG(RCFG(st, off, size, libc.pwrite, val)[0], off, size)[0] # read back to flush
+def WCFG(st:UOp, adev, off:int, val:UOp|int, size:int) -> UOp: # read back to flush
+  return RCFG(RCFG(st, adev, off, size, libc.pwrite, val)[0], adev, off, size)[0]
 
 def RREG32(st:UOp, adev, reg:str, inst=0) -> tuple[UOp, UOp]:
   if (addr:=adev.regs[reg].addr[inst]) < len(adev.mmio): return am_load(st, am_mem(adev, "mmio"), addr * 4)
@@ -127,7 +151,7 @@ def wreg_field(adev, reg:str, **fields): wreg(adev, reg, rreg(adev, reg) & ~adev
 
 def am_fw(adev, name:str, *headers, versioned_header:str|None=None) -> tuple: # a firmware blob and its headers
   blob = memoryview(bytearray(fetch_fw("amdgpu", name, fw.hashes[name])))
-  if AM_DEBUG >= 1: print(f"am {adev.devfmt}: loading firmware {name}: {hashlib.sha256(blob).hexdigest()}")
+  if AM_DEBUG >= 1: print(f"am {adev.pci_dev.name}: loading firmware {name}: {hashlib.sha256(blob).hexdigest()}")
   if versioned_header:
     chdr = am.struct_common_firmware_header.from_address(mv_address(blob))
     headers += (getattr(am, versioned_header + f"_v{chdr.header_version_major}_{chdr.header_version_minor}"),)
@@ -153,7 +177,8 @@ def soc_init_hw(st:UOp, adev) -> UOp:
 
 @uopfunc
 def soc_set_clockgating_state(st:UOp, adev) -> UOp:
-  if adev.ip_ver[am.HDP_HWIP] >= (5,2,1): st = WREG32_FIELD(st, adev, "regHDP_MEM_POWER_CTRL", atomic_mem_power_ctrl_en=1, atomic_mem_power_ds_en=1)
+  if adev.ip_ver[am.HDP_HWIP] >= (5,2,1):
+    st = WREG32_FIELD(st, adev, "regHDP_MEM_POWER_CTRL", atomic_mem_power_ctrl_en=1, atomic_mem_power_ds_en=1)
   return st.sink()
 
 @uopfunc
@@ -177,12 +202,10 @@ def gmc_init_sw(adev):
   adev.fb_base = (rreg(adev, "regMMMC_VM_FB_LOCATION_BASE") & 0xFFFFFF) << 24
   adev.fb_end = (rreg(adev, "regMMMC_VM_FB_LOCATION_TOP") & 0xFFFFFF) << 24
   adev.mc_base = adev.fb_base + adev.paddr_base
-  adev.vm_base, adev.vm_end = adev.mm.va_base, min(adev.mm.va_base + (1 << adev.mm.va_bits) - 1, 0x7fffffffffff)
-  adev.address_space_mask = (1 << (48 if adev.gc_ver[:2] in {(9,4), (9,5)} else 44)) - 1 # mi3xx has 48-bit, others have 44-bit address space
 
   # Pages for the system aperture default and the protection fault default
-  adev.memscratch_xgmi = adev.paddr_base + adev.mm.palloc(0x1000, zero=False, boot=True)
-  adev.dummy_page_xgmi = adev.paddr_base + adev.mm.palloc(0x1000, zero=False, boot=True)
+  adev.memscratch_xgmi = adev.paddr_base + adev.boot_mem.alloc(0x1000, 0x1000)
+  adev.dummy_page_xgmi = adev.paddr_base + adev.boot_mem.alloc(0x1000, 0x1000)
   adev.mm_insts = adev.aids if adev.nbio_ver[:2] == (7,9) else list(range(len(adev.regs_offset[am.MMHUB_HWIP]))) # dead mmhubs hang us
 
 def gmc_pf_status_reg(adev, ip:str) -> str: return f"reg{ip}VM_L2_PROTECTION_FAULT_STATUS{'_LO32' if adev.gc_ver >= (12,0,0) else ''}"
@@ -208,20 +231,19 @@ def gmc_is_pte_huge_page(adev, pte_lv:int, pte:int) -> bool:
   if adev.gc_ver < (10,0,0): return bool(pte & am.AMDGPU_PDE_PTE) if pte_lv != am.AMDGPU_VM_PDB0 else not (pte & am.AMDGPU_PTE_TF)
   return bool(pte & (am.AMDGPU_PDE_PTE_GFX12 if adev.gc_ver >= (12,0,0) else am.AMDGPU_PDE_PTE))
 
-def gmc_pt(adev, paddr:int, lv:int) -> SimpleNamespace: # a page table, as the memory manager walks it
-  entries = adev.vram.view(paddr, 0x1000, fmt='Q')
-  def set_entry(i:int, paddr:int, table=False, uncached=False, aspace=memory.AddrSpace.PHYS, snooped=False, frag=0, valid=True):
-    if aspace is memory.AddrSpace.PHYS: paddr = adev.paddr_base + paddr
-    assert paddr & adev.address_space_mask == paddr, f"Invalid physical address {paddr:#x}"
-    flags = gmc_pte_flags(adev.gc_ver, adev.soc.MTYPE_UC, lv, table, frag, uncached, aspace is memory.AddrSpace.SYS, snooped, valid)
-    entries[i] = flags | (paddr & 0x0000FFFFFFFFF000)
-  return SimpleNamespace(paddr=paddr, lv=lv, set_entry=set_entry, entry=entries.__getitem__,
-    valid=lambda i: (entries[i] & am.AMDGPU_PTE_VALID) != 0, address=lambda i: (entries[i] & 0x0000FFFFFFFFF000) - adev.paddr_base,
-    is_page=lambda i: lv == am.AMDGPU_VM_PTB or gmc_is_pte_huge_page(adev, lv, entries[i]), supports_huge_page=lambda _: lv >= am.AMDGPU_VM_PDB2)
+def gmc_pte(adev, lv:int, paddr:int, table=False, align=0x1000, system=False, uncached=False, snooped=False) -> int: # system: memory of the host
+  # Pages that are aligned are one tlb fragment: 0 is 4KB, 1 is 8KB and so on
+  frag = 0 if table else align.bit_length() - 13
+  flags = gmc_pte_flags(adev.gc_ver, adev.soc.MTYPE_UC, lv, table, frag, uncached, system, snooped, True)
+  return flags | (paddr + (0 if system else adev.paddr_base))
+
+def gmc_pte_table(adev, lv:int, pte:int) -> int|None:
+  if lv == am.AMDGPU_VM_PTB or gmc_is_pte_huge_page(adev, lv, pte): return None
+  return (pte & 0x0000FFFFFFFFF000) - adev.paddr_base
 
 @uopfunc
 def gmc_init_hw(st:UOp, adev, ip:Literal["MM", "GC"]="MM") -> UOp:
-  gfx9, root = adev.gc_ver < (10,0,0), adev.mm.root_page_table
+  gfx9 = adev.gc_ver < (10,0,0)
   kinds = ['pde0', 'dummy_page', 'range', 'valid', 'read', 'write', 'execute']
   faults = {f'{x}_protection_fault_enable_{y}':1 for x in kinds for y in ['interrupt', 'default']}
   for inst in (adev.mm_insts if ip == "MM" else range(adev.xccs)):
@@ -248,11 +270,11 @@ def gmc_init_hw(st:UOp, adev, ip:Literal["MM", "GC"]="MM") -> UOp:
     if not gfx9: st = WREG32(st, adev, f"reg{ip}VM_L2_CNTL5", walker_priority_client_id=0x1ff, inst=inst)
 
     # Context 0 is the page table of the memory manager
-    st = WREG32_PAIR(st, adev, f"reg{ip}VM_CONTEXT0_PAGE_TABLE_START_ADDR", "_LO32", "_HI32", adev.vm_base >> 12, inst=inst)
-    st = WREG32_PAIR(st, adev, f"reg{ip}VM_CONTEXT0_PAGE_TABLE_END_ADDR", "_LO32", "_HI32", adev.vm_end >> 12, inst=inst)
-    st = WREG32_PAIR(st, adev, f"reg{ip}VM_CONTEXT0_PAGE_TABLE_BASE_ADDR", "_LO32", "_HI32", adev.paddr_base + root.paddr | 1, inst=inst)
+    st = WREG32_PAIR(st, adev, f"reg{ip}VM_CONTEXT0_PAGE_TABLE_START_ADDR", "_LO32", "_HI32", adev.vm.va.base >> 12, inst=inst)
+    st = WREG32_PAIR(st, adev, f"reg{ip}VM_CONTEXT0_PAGE_TABLE_END_ADDR", "_LO32", "_HI32", 0x7fffffffffff >> 12, inst=inst)
+    st = WREG32_PAIR(st, adev, f"reg{ip}VM_CONTEXT0_PAGE_TABLE_BASE_ADDR", "_LO32", "_HI32", adev.paddr_base + adev.vm.root | 1, inst=inst)
     st = WREG32(st, adev, f"reg{ip}VM_CONTEXT0_CNTL", 0x1800000, **faults, enable_context=1,
-      page_table_depth=(2 if gfx9 else 3) - root.lv, page_table_block_size=9 if gfx9 else 0, inst=inst)
+      page_table_depth=(2 if gfx9 else 3) - am.AMDGPU_VM_PDB2, page_table_block_size=9 if gfx9 else 0, inst=inst)
 
     # Disable identity aperture
     st = WREG32_PAIR(st, adev, f"reg{ip}VM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR", "_LO32", "_HI32", 0xfffffffff, inst=inst)
@@ -289,7 +311,7 @@ def gmc_flush_tlb(st:UOp, adev, vmid:int=0) -> UOp:
 
 def smu_init_sw(adev):
   adev.smu_mod = import_module("smu", adev.mp1_ver)
-  adev.smu_table_paddr = adev.mm.palloc(0x4000, zero=False, boot=True)
+  adev.smu_table_paddr = adev.boot_mem.alloc(0x4000, 0x1000)
 
   # The smu firmware: psp loads it before the tmr since gfx11, a pptable before
   adev.smu_psp_desc = None
@@ -334,7 +356,7 @@ def smu_init_hw(st:UOp, adev) -> UOp:
 
 @uopfunc
 def smu_mode1_reset(st:UOp, adev) -> UOp:
-  if DEBUG >= 2: print(f"am {adev.devfmt}: mode1 reset")
+  if DEBUG >= 2: print(f"am {adev.pci_dev.name}: mode1 reset")
   if adev.mp0_ver >= (14,0,0) or adev.mp0_ver in {(13,0,0), (13,0,7), (13,0,10)}:
     return st.after(smu_send_msg(st, adev, __DEBUGSMC_MSG_Mode1Reset:=2, 0, debug=True)).sink()
   if adev.mp0_ver in {(13,0,6), (13,0,12), (13,0,15)}: return st.after(smu_send_msg(st, adev, adev.smu_mod.PPSMC_MSG_GfxDriverReset, 1)).sink()
@@ -368,14 +390,14 @@ def smu_set_clocks(st:UOp, adev, level:int|None) -> UOp: # None: any frequency, 
 
 @uopfunc
 def smu_set_power_limit(st:UOp, adev, watts:float) -> UOp:
-  if DEBUG >= 2: print(f"am {adev.devfmt}: GPU power limit set to {max(int(round(watts)), 1)}W")
+  if DEBUG >= 2: print(f"am {adev.pci_dev.name}: GPU power limit set to {max(int(round(watts)), 1)}W")
   return st.after(smu_send_msg(st, adev, adev.smu_mod.PPSMC_MSG_SetPptLimit, max(int(round(watts)), 1))).sink()
 
 # **** gfx
 
 def gfx_init_sw(adev):
   adev.xccs = sum(1 for i in adev.regs_offset[am.GC_HWIP] if i not in adev.harvested[am.GC_HWIP])
-  adev.mqd_paddr = [adev.mm.palloc(0x1000 * adev.xccs, zero=False, boot=True) for _ in range(2)]
+  adev.mqd_paddr = [adev.boot_mem.alloc(0x1000 * adev.xccs, 0x1000) for _ in range(2)]
 
   # PFP, ME, MEC firmware
   adev.ucode_start = {}
@@ -455,7 +477,8 @@ def gfx_init_gc(st:UOp, adev) -> UOp:
     st = WREG32_FIELD(st, adev, "regGRBM_CNTL", read_timeout=0xff, inst=xcc)
 
     # Apertures of every vmid: LDS 0x10000000'00000000 (4GB), Scratch 0x20000000'00000000 (4GB)
-    shmem = ({'initial_inst_prefetch':3} if adev.gc_ver[0] >= 10 else {'retry_disable':1}) | ({'f8_mode':1} if adev.gc_ver[:2] == (9,4) else {})
+    prefetch = {'initial_inst_prefetch':3} if adev.gc_ver[0] >= 10 else {'retry_disable':1}
+    shmem = prefetch | ({'f8_mode':1} if adev.gc_ver[:2] == (9,4) else {})
     for vmid in range(16):
       st = WREG32(st, adev, "regGRBM_GFX_CNTL", vmid=vmid, inst=xcc)
       st = WREG32(st, adev, "regSH_MEM_CONFIG", **shmem, address_mode=adev.soc.SH_MEM_ADDRESS_MODE_64,
@@ -594,10 +617,9 @@ def gfx_dequeue_hqds(st:UOp, adev) -> UOp:
 
 def ih_init_sw(adev):
   # Two rings and their wptr pages: (ring, wptr, register suffix, ring id)
-  adev.ih_ring_size = 256 << 10
-  adev.ih_rings = [(adev.mm.palloc(adev.ih_ring_size, zero=False, boot=True), adev.mm.palloc(0x1000, zero=False, boot=True), suf, i)
+  adev.ih_rings = [(adev.boot_mem.alloc(IH_RING_SIZE, 0x1000), adev.boot_mem.alloc(0x1000, 0x1000), suf, i)
                    for i, suf in enumerate(["", "_RING1"])]
-  adev.ih_ring_view = adev.vram.view(offset=adev.ih_rings[0][0], size=adev.ih_ring_size, fmt='I')
+  adev.ih_ring_view = adev.vram.view(offset=adev.ih_rings[0][0], size=IH_RING_SIZE, fmt='I')
 
   # Names of the clients and sources of interrupts
   adev.ih_clients = am.enum_soc21_ih_clientid if (soc21:=adev.gc_ver[0] >= 11) else am.enum_soc15_ih_clientid
@@ -612,31 +634,31 @@ def ih_interrupt_handler(adev):
   _, _, suf, _ = adev.ih_rings[0]
   wptr, rptr = rreg_fields(adev, f"regIH_RB_WPTR{suf}"), rreg(adev, "regIH_RB_RPTR")
   while rptr != wptr['offset']:
-    entry = [adev.ih_ring_view[(rptr + i) % (adev.ih_ring_size // 4)] for i in range(8)]
-    rptr = (rptr + 8) % (adev.ih_ring_size // 4)
+    entry = [adev.ih_ring_view[(rptr + i) % (IH_RING_SIZE // 4)] for i in range(8)]
+    rptr = (rptr + 8) % (IH_RING_SIZE // 4)
     client, src, ring_id, vmid, vmid_type, pasid, node = \
       [getattr(am, f'SOC15_{n}_FROM_IH_ENTRY')(entry) for n in ['CLIENT_ID', 'SOURCE_ID', 'RING_ID', 'VMID', 'VMID_TYPE', 'PASID', 'NODEID']]
     ctx = [getattr(am, f'SOC15_CONTEXT_ID{i}_FROM_IH_ENTRY')(entry) for i in range(4)]
     src_name = adev.ih_srcs.get(client, {}).get(src, '')
     if src_name in {"SDMA_TRAP", "CP_EOP_INTR"}: continue
-    print(f"am {adev.devfmt}: IH ({rptr:#x}/{wptr['offset']:#x}) client={adev.ih_clients.get(client)} src={src_name}({src}) "
+    print(f"am {adev.pci_dev.name}: IH ({rptr:#x}/{wptr['offset']:#x}) client={adev.ih_clients.get(client)} src={src_name}({src}) "
           f"ring={ring_id} vmid={vmid}({vmid_type}) pasid={pasid} node={node} ctx=[{ctx[0]:#x}, {ctx[1]:#x}, {ctx[2]:#x}, {ctx[3]:#x}]")
     if src_name == "SQ_INTERRUPT_ID":
       enc_type = getbits(ctx[1], 6, 7) if (is_soc21:=adev.gc_ver[0] >= 11) else getbits(ctx[0], 26, 27)
       err_type = getbits(ctx[0], 21, 24) if is_soc21 else getbits((ctx[0] & 0xfff) | ((ctx[0]>>16) & 0xf000) | ((ctx[1]<<16) & 0xff0000), 20, 23)
       err_info = f" ({['EDC_FUE', 'ILLEGAL_INST', 'MEMVIOL', 'EDC_FED'][err_type]})" if enc_type == 2 else ""
-      print(f"am {adev.devfmt}: sq_intr: {['auto', 'wave', 'error'][enc_type]}{err_info}")
+      print(f"am {adev.pci_dev.name}: sq_intr: {['auto', 'wave', 'error'][enc_type]}{err_info}")
       adev.state[FAULT] |= enc_type == 2
     elif src_name == "UTCL2_FAULT" or (adev.gc_ver[0] == 9 and client == am.SOC15_IH_CLIENTID_UTCL2):
       va = (rreg(adev, 'regGCVM_L2_PROTECTION_FAULT_ADDR_HI32') << 32) | rreg(adev, 'regGCVM_L2_PROTECTION_FAULT_ADDR_LO32')
-      print(f"am {adev.devfmt}: GCVM_L2_PROTECTION_FAULT_STATUS: {rreg_fields(adev, gmc_pf_status_reg(adev, 'GC'))} {va<<12:#x}")
+      print(f"am {adev.pci_dev.name}: GCVM_L2_PROTECTION_FAULT_STATUS: {rreg_fields(adev, gmc_pf_status_reg(adev, 'GC'))} {va<<12:#x}")
       wreg_field(adev, 'regGCVM_L2_PROTECTION_FAULT_CNTL', clear_protection_fault_status_addr=1)
       adev.state[FAULT] = 1
     else: adev.state[FAULT] = 1
 
   # Drain the ring, clear an overflow
   wptr = rreg_fields(adev, f"regIH_RB_WPTR{suf}")
-  wreg(adev, "regIH_RB_RPTR", wptr['offset'] % (adev.ih_ring_size // 4))
+  wreg(adev, "regIH_RB_RPTR", wptr['offset'] % (IH_RING_SIZE // 4))
   if wptr['rb_overflow']:
     wreg_field(adev, f"regIH_RB_WPTR{suf}", rb_overflow=0)
     wreg_field(adev, f"regIH_RB_CNTL{suf}", wptr_overflow_clear=1)
@@ -646,12 +668,12 @@ def ih_interrupt_handler(adev):
   bif_intr = rreg_fields(adev, "regBIF_BX0_BIF_DOORBELL_INT_CNTL")
   athub_err, cntlr_err = bif_intr['ras_athub_err_event_interrupt_status'], bif_intr['ras_cntlr_interrupt_status']
   if athub_err or cntlr_err:
-    print(f"am {adev.devfmt}: fatal hardware error detected: {'RAS_ATHUB_ERR_EVENT ' if athub_err else ''}{'RAS_CNTLR' if cntlr_err else ''}")
+    print(f"am {adev.pci_dev.name}: fatal hardware error detected: {'RAS_ATHUB_ERR_EVENT ' if athub_err else ''}{'RAS_CNTLR' if cntlr_err else ''}")
     hwid_names = {v:k.removesuffix('_HWID') for k,v in vars(am).items() if k.endswith('_HWID') and isinstance(v, int)}
     for regs in smu_aca_read_banks(adev, ue=True) + smu_aca_read_banks(adev, ue=False):
       acatyp = 'Uncorrectable' if (regs[1] >> 61) & 1 and (regs[1] >> 57) & 1 else 'Correctable'
       hwname = f'{hwid_names.get((regs[5] >> 32) & 0xFFF, "")} ({(regs[5] >> 32) & 0xFFF:#03x})'
-      print(f"am {adev.devfmt}: {acatyp} ACA: {hwname} mcatype={(regs[5] >> 48) & 0xFFFF:#06x} regs=[{', '.join(f'{r:#x}' for r in regs)}]")
+      print(f"am {adev.pci_dev.name}: {acatyp} ACA: {hwname} mcatype={(regs[5] >> 48) & 0xFFFF:#06x} regs=[{', '.join(f'{r:#x}' for r in regs)}]")
     wreg(adev, "regBIF_BX0_BIF_DOORBELL_INT_CNTL", ras_cntlr_interrupt_clear=cntlr_err, ras_athub_err_event_interrupt_clear=athub_err)
     adev.state[FAULT] = 1
 
@@ -659,7 +681,7 @@ def ih_interrupt_handler(adev):
 def ih_init_hw(st:UOp, adev) -> UOp:
   for ring, rwptr, suf, ring_id in adev.ih_rings:
     st = WREG32_PAIR(st, adev, "regIH_RB_BASE", suf, f"_HI{suf}", (adev.mc_base + ring) >> 8)
-    st = WREG32(st, adev, f"regIH_RB_CNTL{suf}", mc_space=4, wptr_overflow_clear=1, rb_size=((adev.ih_ring_size//4)-1).bit_length(),
+    st = WREG32(st, adev, f"regIH_RB_CNTL{suf}", mc_space=4, wptr_overflow_clear=1, rb_size=((IH_RING_SIZE//4)-1).bit_length(),
       mc_snoop=1, mc_ro=0, mc_vmid=0, **({'wptr_overflow_enable': 1, 'rptr_rearm': 1} if ring_id == 0 else {'rb_full_drain_enable': 1}))
     if ring_id == 0: st = WREG32_PAIR(st, adev, "regIH_RB_WPTR_ADDR", "_LO", "_HI", adev.mc_base + rwptr)
     st = WREG32(st, adev, f"regIH_RB_WPTR{suf}", 0)
@@ -739,7 +761,7 @@ def sdma_fini_hw(st:UOp, adev) -> UOp:
 
 @uopfunc
 def sdma_setup_ring(st:UOp, adev, ring_addr:int, ring_size:int, rptr_addr:int, wptr_addr:int, idx:int) -> UOp:
-  if idx >= adev.sdma_engs: raise RuntimeError(f"am {adev.devfmt}: sdma queue {idx} is not available")
+  if idx >= adev.sdma_engs: raise RuntimeError(f"am {adev.pci_dev.name}: sdma queue {idx} is not available")
   pipe, queue = (idx // 4, idx % 4) if adev.sdma_ver < (5,0,0) else (idx, 0)
   reg, inst = ("regSDMA_GFX", pipe+queue*4) if adev.sdma_ver[:2] == (4,4) else (f"regSDMA{pipe}_QUEUE{queue}", 0)
   doorbell = am.AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 + (pipe+queue*4) * 0xA
@@ -763,15 +785,16 @@ def sdma_setup_ring(st:UOp, adev, ring_addr:int, ring_size:int, rptr_addr:int, w
 
 def psp_init_sw(adev):
   adev.psp_reg = "regMP0_SMN_C2PMSG" if adev.mp0_ver < (14,0,0) else "regMPASP_SMN_C2PMSG"
-  adev.psp_msg1_paddr = adev.mm.palloc(am.PSP_1_MEG, align=am.PSP_1_MEG, zero=False, boot=True)
-  adev.psp_cmd_paddr = adev.mm.palloc(am.PSP_CMD_BUFFER_SIZE, zero=False, boot=True)
-  adev.psp_fence_paddr = adev.mm.palloc(am.PSP_FENCE_BUFFER_SIZE, zero=True, boot=True)
-  adev.psp_ring_size, adev.psp_ring_paddr = 0x10000, adev.mm.palloc(0x10000, zero=False, boot=True)
+  adev.psp_msg1_paddr = adev.boot_mem.alloc(am.PSP_1_MEG, am.PSP_1_MEG)
+  adev.psp_cmd_paddr = adev.boot_mem.alloc(am.PSP_CMD_BUFFER_SIZE, 0x1000)
+  adev.psp_fence_paddr = adev.boot_mem.alloc(am.PSP_FENCE_BUFFER_SIZE, 0x1000)
+  adev.vram.view(adev.psp_fence_paddr, am.PSP_FENCE_BUFFER_SIZE)[:] = bytes(am.PSP_FENCE_BUFFER_SIZE)
+  adev.psp_ring_paddr = adev.boot_mem.alloc(PSP_RING_SIZE, 0x1000)
 
   # TMR: the first runtime allocation on both full and partial boots, so the resident TMR keeps the same address
   adev.psp_tmr_paddr, adev.psp_boot_time_tmr = 0, adev.mp0_ver in {(13,0,6), (13,0,14), (14,0,2), (14,0,3)}
   adev.psp_autoload_tmr = adev.mp0_ver not in {(13,0,6), (13,0,14)}
-  if not adev.psp_boot_time_tmr: adev.psp_tmr_paddr = adev.mm.pa_allocator.alloc(am.PSP_TMR_ALIGNMENT, am.PSP_TMR_ALIGNMENT)
+  if not adev.psp_boot_time_tmr: adev.psp_tmr_paddr = adev.phys_mem.alloc(am.PSP_TMR_ALIGNMENT, am.PSP_TMR_ALIGNMENT)
 
   # SOS firmware: the components the bootloader loads
   blob, sos_hdr = am_fw(adev, f"psp_{fw_ver(adev.mp0_ver)}_sos.bin", versioned_header='struct_psp_firmware_header')
@@ -782,8 +805,8 @@ def psp_init_sw(adev):
 
 def psp_tmr_init(adev): # the tmr size is known after boot: the allocation gets it, at the same address
   if adev.psp_boot_time_tmr: return
-  adev.mm.pa_allocator.free(adev.psp_tmr_paddr)
-  tmr_paddr = adev.mm.pa_allocator.alloc(adev.state[TMR], am.PSP_TMR_ALIGNMENT)
+  adev.phys_mem.free(adev.psp_tmr_paddr)
+  tmr_paddr = adev.phys_mem.alloc(adev.state[TMR], am.PSP_TMR_ALIGNMENT)
   assert tmr_paddr == adev.psp_tmr_paddr, f"TMR moved from {adev.psp_tmr_paddr:#x} to {tmr_paddr:#x}"
 
 def psp_sos_alive(st:UOp, adev) -> tuple[UOp, UOp]:
@@ -843,7 +866,7 @@ def psp_load_sos(st:UOp, adev) -> UOp:
     (am.PSP_FW_TYPE_PSP_RAS_DRV, am.PSP_BL__LOAD_RASDRV), (am.PSP_FW_TYPE_PSP_SOS, am.PSP_BL__LOAD_SOSDRV)]
   for fw_type, compid in components:
     if fw_type not in adev.sos_fw: continue
-    if DEBUG >= 2: print(f"am {adev.devfmt}: loading sos component: {am.enum_psp_fw_type.get(fw_type)}")
+    if DEBUG >= 2: print(f"am {adev.pci_dev.name}: loading sos component: {am.enum_psp_fw_type.get(fw_type)}")
     st = st.after(psp_wait_for_bootloader(st, adev))
     st = st.after(psp_prep_msg1(st, adev, adev.sos_fw[fw_type]))
     st = WREG32(st, adev, f"{adev.psp_reg}_36", (adev.mc_base + adev.psp_msg1_paddr) >> 20)
@@ -860,7 +883,7 @@ def psp_ring_create(st:UOp, adev) -> UOp:
   # Wait until the sOS is ready, then create the ring
   st = wait_reg(st, adev, f"{adev.psp_reg}_64", 0x80000000, 0x80000000, msg="sOS not ready")
   st = WREG32_PAIR(st, adev, adev.psp_reg, "_69", "_70", adev.mc_base + adev.psp_ring_paddr)
-  st = WREG32(st, adev, f"{adev.psp_reg}_71", adev.psp_ring_size)
+  st = WREG32(st, adev, f"{adev.psp_reg}_71", PSP_RING_SIZE)
   st = am_sleep(WREG32(st, adev, f"{adev.psp_reg}_64", am.PSP_RING_TYPE__KM << 16), 0.02)
   return wait_reg(st, adev, f"{adev.psp_reg}_64", 0x8000FFFF, 0x80000000, msg="sOS ring not created").sink()
 
@@ -868,7 +891,7 @@ def psp_ring_create(st:UOp, adev) -> UOp:
 def psp_load_ip_fw(st:UOp, adev, fw_types:list[int], fw_bytes:memoryview) -> UOp:
   st = st.after(psp_prep_msg1(st, adev, fw_bytes))
   for fw_type in fw_types:
-    if DEBUG >= 2: print(f"am {adev.devfmt}: loading fw: {am.enum_psp_gfx_fw_type.get(fw_type)}")
+    if DEBUG >= 2: print(f"am {adev.pci_dev.name}: loading fw: {am.enum_psp_gfx_fw_type.get(fw_type)}")
     cmd = am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_LOAD_IP_FW)
     cmd.cmd.cmd_load_ip_fw.fw_phy_addr_hi, cmd.cmd.cmd_load_ip_fw.fw_phy_addr_lo = data64(adev.mc_base + adev.psp_msg1_paddr)
     cmd.cmd.cmd_load_ip_fw.fw_size, cmd.cmd.cmd_load_ip_fw.fw_type = len(fw_bytes), fw_type
@@ -916,26 +939,23 @@ def am_mode1_reset(st:UOp, adev) -> UOp:
   st = am_sleep(st.after(smu_mode1_reset(st, adev)), 0.5)
 
   # Config reads fail fast (0xffff) on a wedged gpu; mmio reads would hang until the root port completion timeout
-  msg = f"am {adev.devfmt}: gpu did not return from mode1 reset, reboot required"
-  return wait_cond(st, adev, lambda st: RCFG(st, pci.PCI_VENDOR_ID, 2), value=0x1002, timeout_ms=2000, msg=msg).sink()
+  msg = f"am {adev.pci_dev.name}: gpu did not return from mode1 reset, reboot required"
+  return wait_cond(st, adev, lambda st: RCFG(st, adev, pci.PCI_VENDOR_ID, 2), value=0x1002, timeout_ms=2000, msg=msg).sink()
 
 @uopfunc
 def am_reset(st:UOp, adev) -> UOp:
   # No dma during the reset. A gpu with a live sos and smu was set up: a mode1 reset makes it new
-  st, cmd = RCFG(st, pci.PCI_COMMAND, 2)
-  st = WCFG(st, pci.PCI_COMMAND, cmd & ~pci.PCI_COMMAND_MASTER, 2)
+  st, cmd = RCFG(st, adev, pci.PCI_COMMAND, 2)
+  st = WCFG(st, adev, pci.PCI_COMMAND, cmd & ~pci.PCI_COMMAND_MASTER, 2)
   st, sos = psp_sos_alive(st, adev)
   st = UOp.cond(sos, lambda st: smu_send_msg(st, adev, adev.smu_mod.PPSMC_MSG_GetSmuVersion, 0, timeout=100, suppress=True), st)
   st, smu = RREG32(st, adev, "mmMP1_SMN_C2PMSG_90")
   if adev.is_hive: st = am_fail(st, adev, sos & smu.ne(0), RuntimeError("Malformed state. Use extra/amdpci/hive_reset.py to reset the hive"))
   else: st = UOp.cond(sos & smu.ne(0), lambda st: am_mode1_reset(st, adev), st)
 
-  # The reset enables aspm again: L1 across retimers makes reads oscillate to 0xffffffff. Then the dma is back
-  if adev.pcie_cap:
-    st, lnkctl = RCFG(st, adev.pcie_cap + pci.PCI_EXP_LNKCTL, 2)
-    st = WCFG(st, adev.pcie_cap + pci.PCI_EXP_LNKCTL, lnkctl & ~pci.PCI_EXP_LNKCTL_ASPMC, 2)
-  st, cmd = RCFG(st, pci.PCI_COMMAND, 2)
-  return WCFG(st, pci.PCI_COMMAND, cmd | pci.PCI_COMMAND_MASTER, 2).sink()
+  # The dma is back
+  st, cmd = RCFG(st, adev, pci.PCI_COMMAND, 2)
+  return WCFG(st, adev, pci.PCI_COMMAND, cmd | pci.PCI_COMMAND_MASTER, 2).sink()
 
 # a full boot sets up every block, a partial boot (of a gpu am booted and finalized) keeps these
 FULL_BOOT_FUNCS = [am_reset, soc_init_hw, gmc_init_hw, ih_init_hw, psp_init_hw, smu_init_hw]
