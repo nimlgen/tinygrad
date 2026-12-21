@@ -9,7 +9,7 @@ from tinygrad.runtime.autogen.am import am
 from tinygrad.runtime.support.amd import AMDReg, import_asic_regs, import_soc
 from tinygrad.runtime.support.memory import MemoryManager
 from tinygrad.runtime.support.system import PCIDev
-from extra.am2.ip import FAULT, RESET, PARTIAL, am_run, pci_disable_aspm, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
+from extra.am2.ip import FAULT, RESET, PARTIAL, am_run, am_call, am_exec, pci_disable_aspm, gmc_pt, gmc_flush_tlb, ih_interrupt_handler, psp_tmr_init
 from extra.am2.ip import gfx_setup_ring, sdma_setup_ring
 from extra.am2.ip import gmc_init_sw, ih_init_sw, psp_init_sw, smu_init_sw, sdma_init_sw, gfx_init_sw, am_fini_hw, am_recover_hw
 from extra.am2.ip import am_boot_state, am_boot_steps, psp_start, psp_alloc_fw, psp_stage_fw, psp_free_fw
@@ -124,7 +124,8 @@ def am_init(pci_dev:PCIDev) -> SimpleNamespace:
   # Booting done: the tmr has its size, then the firmware below it goes, mappings flush the tlb
   psp_tmr_init(adev)
   psp_free_fw(adev)
-  adev.mm.on_range_mapped = lambda: am_run(adev, gmc_flush_tlb)
+  flush_tlb = am_call(adev, gmc_flush_tlb) # every mapping runs it: built once
+  adev.mm.on_range_mapped = lambda: am_exec(adev, flush_tlb)
   adev.is_booting = False
   if DEBUG >= 2: print(f"am {adev.devfmt}: boot done")
   return adev

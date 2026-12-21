@@ -26,12 +26,16 @@ def am_mem(adev, name:str) -> UOp: return adev.pci_dev.bars[{"vram": 0, "mmio": 
 def am_ok(st:UOp) -> UOp: return st.index(ERR).load().eq(0)
 def am_set(st:UOp, word:int, val:UOp|int) -> UOp: return st.after(st.index(word).store(UOp.const(val, dtypes.uint32)))
 
-def am_run(adev, fn, *args) -> int: # run a uopfunc of the gpu on the cpu it is on: raise its first error, or give its RET
-  call = UOp.sink(fn(am_state(adev), adev, *args), arg=KernelInfo(f"am_{fn.__name__}", optimized=True)).call()
+def am_call(adev, fn, *args) -> UOp: # a uopfunc of the gpu as a program of the cpu it is on
+  return UOp.sink(fn(am_state(adev), adev, *args), arg=KernelInfo(f"am_{fn.__name__}", optimized=True)).call()
+
+def am_exec(adev, call:UOp) -> int: # run it there: raise its first error, or give its RET
   run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True)), update_stats=False)
   if (code:=adev.state[ERR]) == 0: return adev.state[RET]
   adev.state[ERR] = 0
   raise list(adev.errors.values())[code - 1]
+
+def am_run(adev, fn, *args) -> int: return am_exec(adev, am_call(adev, fn, *args))
 
 # **** access
 
