@@ -43,7 +43,7 @@ def serve_read(node:Serve, addr:int, n:int) -> bytes: return serve_turn(node, "s
 def serve_write(node:Serve, addr:int, data:bytes):
   # a word rides in the turn and is one store: a recv to a register is the kernel's copy, a byte at a time
   if len(data) <= 8: serve_turn(node, "memcpy", addr, node.link[CODE] + CALL, len(data), data=data)
-  else: serve_turn(node, "recv", node.link[CONN], addr, len(data), socket.MSG_WAITALL, tail=data)
+  else: serve_turn(node, "recv", node.link[CONN], addr, len(data), 0x100, tail=data) # the node is linux: its MSG_WAITALL
 
 def serve_load(node:Serve, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int:
   image = jit_loader(lib, base=(addr:=node.link[CODE] + node.loaded), link_syms=lambda sym: dict(links).get(sym) or serve_sym(node, sym))

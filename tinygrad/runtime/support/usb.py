@@ -10,7 +10,7 @@ from tinygrad.codegen import to_program
 from tinygrad.codegen.hcq2 import HCQ_DEVS, ccall, patch, to_name, get_time_ms, layout_args, get_call_kernel_args
 from tinygrad.codegen.compile import lower_call
 from tinygrad.runtime.support.memory import TLSFAllocator
-from tinygrad.runtime.support.system import PCIDev, pci_dev, host_run, RCFG, WCFG
+from tinygrad.runtime.support.system import PCIDev, pci_dev, host_run, host_for, RCFG, WCFG
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.compiler_cpu import SDCC
 
@@ -123,8 +123,8 @@ def asm24_link(lib:bytes, name:str, flags:tuple[str, ...]) -> tuple[str, ...]: #
     pathlib.Path(d, "p.rel").write_bytes(lib)
     pathlib.Path(d, "p.lst").touch()
     ret = subprocess.run([*SDCC, "--nostdlib", *flags, "p.rel"], cwd=d, capture_output=True, text=True)
-    if "Insufficient ROM" in ret.stdout + ret.stderr: raise MemoryError(f"8051 code ram is full: {name} does not fit")
-    if ret.returncode or "?ASlink" in ret.stdout: raise RuntimeError(f"8051 link of {name} failed: {ret.stdout}{ret.stderr}")
+    if "Insufficient" in ret.stderr: raise MemoryError(f"8051 code or data ram is full: {name} does not fit")
+    if ret.returncode: raise RuntimeError(f"8051 link of {name} failed: {ret.stdout}{ret.stderr}")
     return tuple(pathlib.Path(d, f"p.{ext}").read_text() for ext in ("ihx", "map"))
 
 def asm24_load(ctrl:ASM24, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int: # linked at the end of the code and data, then loaded
@@ -133,8 +133,8 @@ def asm24_load(ctrl:ASM24, lib:bytes, name:str, links:tuple[tuple[str, int], ...
   code = max([end for _, end in ctrl.loaded.values()], default=ctrl.exports["code"])
   known = {**ctrl.exports, **{f"_{n}": a for n, a in links}}
   syms = [f"-Wl-g{n}={a:#x}" for n, a in known.items() if f"S {n} Ref".encode() in lib] # the linker refuses a symbol nobody uses
-  locs = ["--code-loc", hex(code), "--xram-loc", hex(ctrl.data), "--xram-size", "0x5C00", "--data-loc", "0x43", "--iram-size", "0x80", "-Wl-bBSEG=2"]
-  ihx, sym = asm24_link(lib, name, (*locs, *syms))
+  locs = ["--code-loc", hex(code), "--xram-loc", hex(ctrl.data), "--xram-size", hex(0x5C00 - ctrl.data)] # up to the external stack
+  ihx, sym = asm24_link(lib, name, (*locs, "--data-loc", "0x43", "--iram-size", "0x80", "-Wl-bBSEG=2", *syms))
 
   # the image from its hex records, loaded 512 bytes a transfer
   recs = [(int(line[3:7], 16) - code, bytes.fromhex(line[9:-2])) for line in ihx.splitlines() if line[7:9] == "00"]
@@ -167,9 +167,6 @@ def asm24_node(ctrl:ASM24) -> Node:
 def asm24_list() -> list[tuple[c.POINTER[libusb.struct_libusb_device], str]]: return USB3.list_devices(0xADD1, 1) + USB3.list_devices(0x3801, 1)
 
 # what an os does for a gpu behind bridges. the 8051 has none: it runs this, and again after the gpu's reset
-def pci_for(dep:UOp, n:int, body:Callable[[UOp, UOp], UOp]) -> UOp: # body(dep, i) n times
-  i = UOp.range(n, next(UOp.unique_num), dtype=dtypes.int)
-  return dep.after(UOp(Ops.NOOP).after(body(dep.after(i), i)).end(i))
 
 @uopfunc
 def pci_setup(cfg:UOp, out:UOp, gpu_bus:int=4, mem_base:int=0x10000000, pref_mem_base:int=32 << 30) -> UOp: # out: address and size of each bar
@@ -186,7 +183,7 @@ def pci_setup(cfg:UOp, out:UOp, gpu_bus:int=4, mem_base:int=0x10000000, pref_mem
     dep = WCFG(dep, cfg, at + pci.PCI_PREF_LIMIT_UPPER32, 0xffffffff, 4)
 
     return WCFG(dep, cfg, at + pci.PCI_COMMAND, pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, 1)
-  dep = pci_for(cfg, gpu_bus, bridge)
+  dep = host_for(cfg, gpu_bus, bridge)
 
   # resize bar 0: a bounded walk of the extended capabilities, it stays at 0 once it is over
   cap_ptr, top = (UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG) for _ in range(2))
@@ -198,11 +195,11 @@ def pci_setup(cfg:UOp, out:UOp, gpu_bus:int=4, mem_base:int=0x10000000, pref_mem
       dep, ctrl = RCFG(dep, cfg, cap + 0x08, 4)
       def bit(dep:UOp, i:UOp) -> UOp:
         return top.after(dep).index(0).store(top.after(dep).index(0).load() + (sizes >> 5 >> i).ne(0).cast(dtypes.uint32))
-      dep = pci_for(dep.after(top.after(dep).index(0).store(0)), 27, bit)
+      dep = host_for(dep.after(top.after(dep).index(0).store(0)), 27, bit)
       return WCFG(dep, cfg, cap + 0x08, (ctrl & 0xffffe0ff) | (top.after(dep).index(0).load() << 8), 4)
     dep = UOp.cond(cap.ne(0) & (hdr & 0xffff).eq(pci.PCI_EXT_CAP_ID_REBAR), resize, dep)
     return cap_ptr.after(dep).index(0).store(cap.ne(0).where((hdr >> 20) & 0xffc, 0))
-  dep = pci_for(dep.after(cap_ptr.after(dep).index(0).store(0x100)), 48, ext_cap)
+  dep = host_for(dep.after(cap_ptr.after(dep).index(0).store(0x100)), 48, ext_cap)
 
   # the bars: the next address of memory and of prefetchable memory, in 2 MB. the upper half of a 64 bit bar is skipped
   mem_space, skip = UOp.placeholder((2,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.placeholder((1,), dtypes.uint32, addrspace=AddrSpace.REG)
@@ -229,7 +226,7 @@ def pci_setup(cfg:UOp, out:UOp, gpu_bus:int=4, mem_base:int=0x10000000, pref_mem
       return mem_space.after(dep).index(bar_mem).store(addr + (size_hi << 11) + (size_lo >> 21) + (size_lo & 0x1fffff).ne(0).cast(dtypes.uint32))
     dep = UOp.cond(is_bar, assign, dep)
     return skip.after(dep).index(0).store((is_bar & bar_64).cast(dtypes.uint32))
-  dep = pci_for(dep, 6, bar)
+  dep = host_for(dep, 6, bar)
 
   return WCFG(dep, cfg, pci.PCI_COMMAND, pci.PCI_COMMAND_IO | pci.PCI_COMMAND_MEMORY | pci.PCI_COMMAND_MASTER, 1).sink()
 
@@ -282,7 +279,7 @@ def usb_poke(link:UOp, addr:UOp, val:UOp) -> UOp: # a dword: 0xF5 runs the firmw
 
 def is_host(b:UOp) -> bool: return any(d.split(":")[0] not in HCQ_DEVS for d in to_tuple(b.device))
 def node_of(b:UOp) -> str: return d if (d:=to_tuple(b.device)[0]).startswith("CPU:") else host_of(d) # the 8051 that reaches it
-def usb_addr(b:UOp, idx:UOp, dt:DType) -> UOp: return b.without_after.getaddr(node_of(b)) + (idx * dt.itemsize).cast(dtypes.uint64) # of b[idx]
+def usb_addr(b:UOp, idx:UOp, dt:DType) -> UOp: return b.without_after.getaddr(node_of(b)) + idx.cast(dtypes.uint64) * dt.itemsize # of b[idx]
 def usb_deps(b:UOp) -> tuple[UOp, ...]: # deps through views
   return (b.src[1:] if b.op is Ops.AFTER else ()) + (usb_deps(b.src[0]) if b.op in (Ops.BITCAST, Ops.SHRINK, Ops.AFTER) else ())
 
@@ -502,9 +499,11 @@ def asm24_submit(s:UOp, q:UOp) -> UOp|None: # a batch on the 8051 is its program
   args = layout_args(get_call_kernel_args(call, prg, (q.device,)))
   req = UOp.alloc((size:=max((o + w.dtype.itemsize for o, w in args), default=1),), dtypes.uint8, device=host_of(q.device), name="asm24_args")
 
-  # 0xF5 runs it on the 8051
+  # 0xF5 runs it on the 8051. the firmware has room for 512 bytes of args: more are in a buffer of the 8051, loaded 512 bytes a transfer
   fxn, req = UOp(Ops.GETADDR, src=(prg,), arg=q.device), patch(req.after(*link_patches), args, bytes(size))
-  done = usb_ctrl(usb_link(q.device), 0x40, 0xF5, fxn, 0, req.index(0), size, 30000) # it acks once the program is done
+  at = UOp.alloc((size,), dtypes.uint8, device=q.device, name="asm24_args").getaddr(q.device) if size > 512 else 0
+  loads = [usb_ctrl(usb_link(q.device), 0x40, 0xF4, at + off, 0, req.index(off), min(512, size - off), 5000) for off in range(512, size, 512)]
+  done = usb_ctrl(usb_link(q.device).after(*loads), 0x40, 0xF5, fxn, at, req.index(0), min(size, 512), 30000) # it acks once the program is done
   for host_side in host_sides: done = host_side(done)
   return done.sink()
 

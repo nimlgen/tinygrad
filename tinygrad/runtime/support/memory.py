@@ -14,10 +14,9 @@ class MMIOInterface:
 class NodeMMIOInterface(MMIOInterface): # memory of a cpu that is not this machine: its node reads and writes it
   def __init__(self, node, addr:int, nbytes:int, fmt='B'): self.node, self.addr, self.nbytes, self.fmt = node, addr, nbytes, fmt # pylint: disable=super-init-not-called
   def __getitem__(self, k):
-    sl, el = k if isinstance(k, slice) else slice(k, k + 1), struct.calcsize(self.fmt)
-    st, en = (sl.start or 0) * el, (len(self) if sl.stop is None else sl.stop) * el
-    data = self.node.read(self.addr + st, en - st)
-    res = data if self.fmt == 'B' else list(struct.unpack(f'<{(en - st) // el}{self.fmt}', data))
+    (st, en, _), el = (k if isinstance(k, slice) else slice(k, k + 1)).indices(len(self)), struct.calcsize(self.fmt)
+    data = self.node.read(self.addr + st * el, (en - st) * el)
+    res = data if self.fmt == 'B' else list(struct.unpack(f'<{en - st}{self.fmt}', data))
     return res if isinstance(k, slice) else res[0]
   def __setitem__(self, k, v):
     st = ((k.start or 0) if isinstance(k, slice) else k) * struct.calcsize(self.fmt)

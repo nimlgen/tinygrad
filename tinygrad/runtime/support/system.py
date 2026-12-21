@@ -321,6 +321,10 @@ def pci_dev(name:str, cfg:UOp, bars:dict[int, tuple[int, int]], setup:Callable[[
     Compiled.link_bufs[mem[i].arg.name] = Buffer(cfg.device, size, options=BufferSpec(external_ptr=addr, nolru=True), preallocate=True)
   return PCIDev(name, cfg, {i: u.replace(arg=dataclasses.replace(u.arg, volatile=True)) for i, u in mem.items()}, setup)
 
+def host_for(dep:UOp, n:int, body:Callable[[UOp, UOp], UOp]) -> UOp: # body(dep, i) n times
+  i = UOp.range(n, next(UOp.unique_num), dtype=dtypes.int)
+  return dep.after(UOp(Ops.NOOP).after(body(dep.after(i), i)).end(i))
+
 def host_run(call:UOp): # a function of a host, run there now
   from tinygrad.engine.realize import run_linear, link_linear
   from tinygrad.codegen.compile import compile_linear
@@ -345,18 +349,18 @@ def sys_map(mem:UOp) -> UOp: # open the file for good: word 0 is the size, then 
   mapped = words.index(1).store(addr.cast(dtypes.int64))
   return words.after(mapped).index(0).store(fd.index(0).load().cast(dtypes.int64)).sink()
 
-def host_sys(host:str, prg, path:str, words:tuple[int, int], data:bytes=b"", **kwargs) -> bytes: # the megabyte once prg ran: 256 bytes and data's
+def host_sys(host:str, prg, path:str, words:tuple[int, int], data:bytes=b"", **kwargs) -> MMIOInterface: # the megabyte once prg ran
   if (name:=to_name(host, "sys")) not in Compiled.link_bufs:
     Compiled.link_bufs[name] = Buffer(host, 1 << 20, options=BufferSpec(nolru=True), preallocate=True)
   mem, view = UOp.extern((1 << 20,), dtypes.uint8, host, name), unwrap(cast(Buffer, Compiled.link_bufs[name]).host)
   view[:256 + len(data)] = struct.pack('<2q', *words) + path.encode().ljust(240, b"\0") + data
   host_run(UOp.sink(prg(mem, **kwargs), arg=KernelInfo("host_" + kwargs.get("name", prg.__name__), optimized=True)).call())
-  return bytes(view[:256 + (0 if data else words[1])])
+  return view
 
 def host_file(host:str, path:str, data:bytes|int, off:int=0) -> bytes: # write data to a file of the host, or read that many bytes of it
-  if isinstance(data, bytes): return host_sys(host, sys_file, path, (off, len(data)), data, fn=libc.pwrite, name="sys_write")
+  if isinstance(data, bytes): return bytes(host_sys(host, sys_file, path, (off, len(data)), data, fn=libc.pwrite, name="sys_write")[:8])
   out = host_sys(host, sys_file, path, (off, data), fn=libc.pread, name="sys_read")
-  return out[256:256 + max(struct.unpack_from('<q', out)[0], 0)]
+  return bytes(out[256:256 + max(struct.unpack_from('<q', out[:8])[0], 0)])
 
 @uopfunc
 def sys_lock(mem:UOp) -> UOp: # the pages of word 1 bytes at word 0 stay where they are
@@ -379,9 +383,10 @@ def pci_open(host:str, pcibus:str) -> PCIDev: # sysfs gives a device to its user
   host_file(host, "/proc/sys/vm/compact_unevictable_allowed", b"0") # its locked pages stay where they are
   rows = [[int(x, 16) for x in line.split()] for line in host_file(host, sysfs + "resource", 4096).decode().splitlines()[:6]]
   sizes = {i: end - start + 1 for i, (start, end, flags) in enumerate(rows) if flags & 0x200} # memory, not io ports
-  fd, _ = struct.unpack_from('<2q', host_sys(host, sys_map, sysfs + "config", (0, 0)))
+  fd, _ = struct.unpack_from('<2q', host_sys(host, sys_map, sysfs + "config", (0, 0))[:16])
+  if fd < 0: raise PermissionError(f"Cannot access PCI device {pcibus} on {host}: run `extra/amdpci/setup_python_cap.sh` or use sudo")
   Compiled.link_bufs[to_name(name, "cfg")] = Buffer(host, 16, options=BufferSpec(nolru=True), initial_value=struct.pack('<2q', fd, 0))
-  bars = {i: (struct.unpack_from('<2q', host_sys(host, sys_map, sysfs + f"resource{i}", (size, 0)))[1], size) for i, size in sizes.items()}
+  bars = {i: (struct.unpack_from('<2q', host_sys(host, sys_map, sysfs + f"resource{i}", (size, 0))[:16])[1], size) for i, size in sizes.items()}
   return pci_dev(name, UOp.extern((2,), dtypes.int64, host, to_name(name, "cfg")), bars)
 
 @uopfunc
@@ -415,7 +420,8 @@ class REMOTEIfaceBase(PCIIfaceBase):
 
   def open(self, dev_id:int, vendor:int, devices:tuple[int, ...]) -> tuple[PCIDev, int]: # on the node of REMOTE=host:port, or on this machine
     host = f"CPU:{remote}" if (remote:=getenv("REMOTE", "")) else "CPU"
-    pcibus, count = visible_device(pci_list(host, vendor, devices), self.dev.__class__.__name__[:-6], dev_id)
+    pcibus, count = visible_device(pci_list(host, vendor, devices), name:=self.dev.__class__.__name__[:-6], dev_id)
+    if not remote: System.flock_acquire(f"{name[:2].lower()}_{pcibus.lower()}.lock") # one user of this machine's device, whatever its driver
     return pci_open(host, pcibus), count
 
   def alloc(self, size:int, host=False, uncached=False, cpu_access=False, contiguous=False, force_devmem=False, zero=False,
@@ -423,4 +429,4 @@ class REMOTEIfaceBase(PCIIfaceBase):
     size, cpu_access = round_up(size, (2 << 20) if size >= (8 << 20) else 0x1000), cpu_access or host
     mapping = self.dev_impl.mm.valloc(size, uncached=uncached, contiguous=cpu_access, zero=zero)
     view = self.dev_impl.vram.view(mapping.paddrs[0][0], mapping.size) if cpu_access else None
-    return BufferStorage(mapping.va_addr, PCIAllocationMeta(mapping, cpu_access, hMemory=mapping.paddrs[0][0]), view)
+    return BufferStorage(mapping.va_addr, PCIAllocationMeta(mapping, False, hMemory=mapping.paddrs[0][0]), view) # the bar's mapping stays

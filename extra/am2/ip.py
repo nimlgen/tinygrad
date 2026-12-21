@@ -2,16 +2,14 @@ from __future__ import annotations
 import ctypes, functools, hashlib
 from types import SimpleNamespace
 from typing import Literal
-from tinygrad.uop.ops import UOp, Ops, KernelInfo, uopfunc
+from tinygrad.uop.ops import UOp, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import to_mv, data64, lo32, hi32, DEBUG, pad_bytes, getbits, round_up, getenv, to_name, fetch_fw, mv_address
 from tinygrad.runtime.autogen import libc, pci
 from tinygrad.runtime.autogen.am import am, fw
 from tinygrad.runtime.support import memory
-from tinygrad.runtime.support.system import RCFG, WCFG
+from tinygrad.runtime.support.system import RCFG, WCFG, host_run, host_for
 from tinygrad.runtime.support.amd import import_module
-from tinygrad.engine.realize import run_linear, link_linear
-from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen.hcq2 import get_time_ms, ccall, patch
 
 AM_DEBUG, VERSION = getenv("AM_DEBUG", 0), 0xA200000D # not am's: the two lay the gpu's memory out differently, each boots in full after the other
@@ -30,7 +28,7 @@ def am_call(adev, fn, *args) -> UOp: # a uopfunc of the gpu as a program of the 
   return UOp.sink(fn(am_state(adev), adev, *args), arg=KernelInfo(f"am_{fn.__name__}", optimized=True)).call()
 
 def am_exec(adev, call:UOp) -> int: # run it there: raise its first error, or give its RET
-  run_linear(link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, cache=True)), update_stats=False)
+  host_run(call)
   if (code:=adev.state[ERR]) == 0: return adev.state[RET]
   adev.state[ERR] = 0
   raise list(adev.errors.values())[code - 1]
@@ -72,10 +70,6 @@ def am_memcpy(st:UOp, mem:UOp, off:UOp|int, data:bytes, rows=()) -> UOp: # rows:
 
 def am_sleep(st:UOp, s:float) -> UOp: return UOp.cond(am_ok(st), lambda st: ccall(libc.usleep, UOp.const(int(s * 1e6), dtypes.uint32).after(st)), st)
 
-def am_for(st:UOp, n:int, body) -> UOp: # body(st, i) n times
-  i = UOp.range(n, next(UOp.unique_num), dtype=dtypes.int)
-  return st.after(UOp(Ops.NOOP).after(body(st.after(i), i)).end(i))
-
 @uopfunc
 def pci_disable_aspm(st:UOp, adev) -> UOp: # RET is the pcie capability
   # L1 across retimers makes reads oscillate to 0xffffffff; power on defaults it enabled. Clearing the GPU endpoint
@@ -87,7 +81,7 @@ def pci_disable_aspm(st:UOp, adev) -> UOp: # RET is the pcie capability
     st, cap_id = RCFG(st, cfg, at + pci.PCI_CAP_LIST_ID, 1)
     st, nxt = RCFG(st, cfg, at + pci.PCI_CAP_LIST_NEXT, 1)
     return cap.after(st).index(0).store((at.ne(0) & cap_id.ne(pci.PCI_CAP_ID_EXP)).where(nxt & 0xfc, at))
-  st = am_for(st.after(cap.after(st).index(0).store(first & 0xfc)), 48, walk)
+  st = host_for(st.after(cap.after(st).index(0).store(first & 0xfc)), 48, walk)
   at = cap.after(st).index(0).load()
   st, cap_id = RCFG(st, cfg, at + pci.PCI_CAP_LIST_ID, 1)
   st, lnkctl = RCFG(st, cfg, at + pci.PCI_EXP_LNKCTL, 2)
@@ -885,7 +879,7 @@ def psp_start(st:UOp, adev) -> UOp: # the sos, unless it runs, and its ring
 @uopfunc
 def psp_start_rlc(st:UOp, adev) -> UOp: # the rlc starts with the firmware of the other blocks
   if adev.gc_ver >= (11,0,0): return psp_ring_submit(st, adev, am.struct_psp_gfx_cmd_resp(cmd_id=am.GFX_CMD_ID_AUTOLOAD_RLC)).sink()
-  return psp_load_ip_fw(st, adev, [am.GFX_FW_TYPE_REG_LIST], adev.sos_fw[am.PSP_FW_TYPE_PSP_RL])
+  return st.after(psp_load_ip_fw(st, adev, [am.GFX_FW_TYPE_REG_LIST], adev.sos_fw[am.PSP_FW_TYPE_PSP_RL])).sink()
 
 def psp_init_steps(adev) -> list[tuple]: # each command its own program: the 8051's stack holds a few calls
   # The toc gives the tmr size, SMU fw should be loaded before TMR

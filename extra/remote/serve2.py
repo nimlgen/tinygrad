@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-import sys, signal, socket, struct, mmap, ctypes, platform, dataclasses
-from typing import Callable
+import sys, signal, socket, struct, mmap, ctypes, platform
 from tinygrad.runtime.autogen import libc
 from tinygrad.device import Buffer, BufferSpec, Compiled
 from tinygrad.helpers import unwrap
@@ -13,15 +12,12 @@ from tinygrad.runtime.support.remote import CONN, SIZE, CODE, DLSYM, MEM, SEND, 
 
 # *** the link: what a user needs to know of the node, sent on connect
 
-ONES = (1 << 64) - 1
+ONES, NODE = (1 << 64) - 1, 6 # a word of the link past what a user reads: the node's pid, a child of it serves a user
 
 Compiled.link_bufs["serve_link"] = Buffer("CPU", WORDS * 8, options=BufferSpec(nolru=True), preallocate=True)
 serve_link = UOp.extern((WORDS,), dtypes.uint64, None, "serve_link")
 
 def blob(data:bytes) -> UOp: return UOp(Ops.BINARY, arg=data).index(0)
-def when(link:UOp, cond:UOp, effect:Callable[..., UOp], *args) -> UOp:
-  live = UOp.range(cond.cast(dtypes.int), next(UOp.unique_num), dtype=dtypes.int)
-  return link.after(UOp(Ops.NOOP).after(effect(link.after(live), *args)).end(live))
 
 # *** linux: libc sockets, an executable mapping, dlsym
 
@@ -45,48 +41,42 @@ def c_memory(size:int) -> UOp: # the memory its users allocate from: none of it 
   return ccall(libc.mmap, 0, UOp.const(size, dtypes.uint64), mmap.PROT_READ | mmap.PROT_WRITE, flags, -1, 0)
 def c_dlsym(name:bytes) -> UOp: return ccall(LIBC_DLSYM, 0, blob(name + b"\0"))
 
-@dataclasses.dataclass(frozen=True)
-class Node:
-  listen: Callable[[int], UOp] = c_listen
-  accept: Callable[[UOp], UOp] = c_accept
-  recv: Callable[[UOp, UOp, UOp|int], UOp] = c_recv
-  send: Callable[[UOp, UOp, UOp|int], UOp] = c_send
-  close: Callable[[UOp], UOp] = c_close
-  code: Callable[[int], UOp] = c_code
-  memory: Callable[[int], UOp] = c_memory
-  dlsym: Callable[[bytes], UOp] = c_dlsym
-
 # *** a turn: a size, that many bytes. they start with a function and its six args, what it returns is at RET. it answers, or nobody does
 
-def next_user(link:UOp, node:Node, listener:UOp) -> UOp:
-  closed = node.close(link[CONN].load())
-  link = link.after(link[CONN].store(node.accept(listener.after(closed))))
-  return node.send(link[CONN].load(), link[0], WORDS * 8)
+def next_user(link:UOp, listener:UOp) -> UOp: # a user is a child of the node: what it opens, maps and breaks goes with it
+  # the child of the user that left is done, the node waits for it. getpid, fork and _exit take nothing: their arg orders them
+  me = ccall(libc.dll.getpid, link[CONN].load()).cast(dtypes.uint64)
+  link = UOp.cond(me.ne(link[NODE]), lambda link: ccall(libc.dll._exit, UOp.const(0, dtypes.int).after(link)), link)
+  link = link.after(link[CONN].store(c_accept(listener.after(link))))
+  pid = ccall(libc.dll.fork, link[CONN].load())
+  link = UOp.cond(pid.eq(0), lambda link: c_send(link[CONN].load(), link[0], WORDS * 8), link)
+  return UOp.cond(pid.ne(0), lambda link: ccall(libc.dll.waitpid, pid.after(c_close(link[CONN].load())), 0, 0), link)
 
 def call(link:UOp, code:UOp) -> UOp:
   words = UOp.placeholder((CALL // 8,), dtypes.uint64, addrspace=AddrSpace.REG)
   words = words.after(ccall(libc.memcpy, words.after(link).index(0), code, CALL))
   ret = words.index(0).store(UOp.native(None, dtype=dtypes.uint64).call(*[words.index(i).load() for i in range(CALL // 8)]))
   return ccall(libc.memcpy, code + RET, words.after(ret).index(0), 8)
-def run(link:UOp, node:Node, code:UOp) -> UOp:
-  loaded = node.recv(link[CONN].load(), code, link[SIZE].load())
-  return when(link, loaded.cast(dtypes.uint64).eq(link[SIZE]), call, code)
+def run(link:UOp, code:UOp) -> UOp:
+  loaded = c_recv(link[CONN].load(), code, link[SIZE].load())
+  return UOp.cond(loaded.cast(dtypes.uint64).eq(link[SIZE]), lambda link: call(link, code), link)
 
 @uopfunc
-def serve(link:UOp, node:Node, port:int) -> UOp:
-  listener, code = node.listen(port), node.code(CODE_SIZE)
-  syms = [link[word].store(node.dlsym(name)) for word, name in ((DLSYM, b"dlsym"), (SEND, b"send"))]
-  link = link.after(link[CONN].store(ONES), link[CODE].store(code), link[MEM].store(node.memory(MEM_SIZE)), *syms)
+def serve(link:UOp, port:int) -> UOp:
+  listener, code = c_listen(port), c_code(CODE_SIZE)
+  syms = [link[word].store(c_dlsym(name)) for word, name in ((DLSYM, b"dlsym"), (SEND, b"send"))]
+  node = link[NODE].store(ccall(libc.dll.getpid).cast(dtypes.uint64))
+  link = link.after(link[CONN].store(ONES), node, link[CODE].store(code), link[MEM].store(c_memory(MEM_SIZE)), *syms)
   turns = UOp.loop(next(UOp.unique_num), link)
-  asked = node.recv(link.after(turns)[CONN].load(), link[SIZE], 8)
+  asked = c_recv(link.after(turns)[CONN].load(), link[SIZE], 8)
   link = link.after(asked)
   sized = asked.eq(8) & link[SIZE].ne(0) & (link[SIZE] <= CODE_SIZE)
-  link = when(link, sized, run, node, code)
-  link = when(link, sized.logical_not(), next_user, node, listener)
+  link = UOp.cond(sized, lambda link: run(link, code), link)
+  link = UOp.cond(sized.logical_not(), lambda link: next_user(link, listener), link)
   return link.backedge(turns, link[CONN].ne(ONES)).sink()
 
 if __name__ == "__main__":
   for sig in (signal.SIGINT, signal.SIGTERM): signal.signal(sig, signal.SIG_DFL)
-  program = serve(serve_link, Node(), int(sys.argv[1]) if len(sys.argv) > 1 else 6667)
+  program = serve(serve_link, int(sys.argv[1]) if len(sys.argv) > 1 else 6667)
   launch = UOp.sink(program, arg=KernelInfo("run_serve", optimized=True)).call(hcq=HCQInfo(("CPU",)))
   run_linear(link_linear(lower_and_compile(UOp(Ops.LINEAR, src=(unwrap(lower_call(launch)),)))), update_stats=False, jit=True)
