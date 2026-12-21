@@ -2,7 +2,7 @@ import ctypes, struct, functools, itertools, subprocess, tempfile, pathlib, re
 from dataclasses import dataclass, field
 from typing import Callable
 from tinygrad.runtime.autogen import libusb, libc, pci
-from tinygrad.helpers import DEBUG, to_mv, round_up, ceildiv, to_tuple, unwrap, to_function_name
+from tinygrad.helpers import DEBUG, to_mv, round_up, ceildiv, to_tuple, unwrap, to_function_name, diskcache
 from tinygrad.dtype import dtypes, DType, AddrSpace
 from tinygrad.uop.ops import AxisType, KernelInfo, UOp, UPat, Ops, PatternMatcher, uopfunc, graph_rewrite
 from tinygrad.device import Buffer, BufferSpec, Compiled, Device, Node, is_iface_usb, host_of
@@ -117,6 +117,16 @@ def asm24_sym(ctrl:ASM24, sym:str) -> int: # a buffer of the link is at its addr
     asm24_write(ctrl, cell:=ctrl.cells.setdefault((sym, val), ctrl.bufs.alloc(8)), struct.pack('<Q', val))
   return cell
 
+@diskcache
+def asm24_link(lib:bytes, name:str, flags:tuple[str, ...]) -> tuple[str, ...]: # the hex records and the map of a program linked where it loads
+  with tempfile.TemporaryDirectory() as d:
+    pathlib.Path(d, "p.rel").write_bytes(lib)
+    pathlib.Path(d, "p.lst").touch()
+    ret = subprocess.run([*SDCC, "--nostdlib", *flags, "p.rel"], cwd=d, capture_output=True, text=True)
+    if "Insufficient ROM" in ret.stdout + ret.stderr: raise MemoryError(f"8051 code ram is full: {name} does not fit")
+    if ret.returncode or "?ASlink" in ret.stdout: raise RuntimeError(f"8051 link of {name} failed: {ret.stdout}{ret.stderr}")
+    return tuple(pathlib.Path(d, f"p.{ext}").read_text() for ext in ("ihx", "map"))
+
 def asm24_load(ctrl:ASM24, lib:bytes, name:str, links:tuple[tuple[str, int], ...]) -> int: # linked at the end of the code and data, then loaded
   links += tuple((f"L_{s}", asm24_sym(ctrl, s)) for s in sorted(set(re.findall(r"S _L_(\w+) Ref", lib.decode(errors="ignore")))))
   if (prg:=ctrl.loaded.get(key:=(lib, name, links))) is not None: return prg[0] # programs of the same code load once
@@ -124,13 +134,7 @@ def asm24_load(ctrl:ASM24, lib:bytes, name:str, links:tuple[tuple[str, int], ...
   known = {**ctrl.exports, **{f"_{n}": a for n, a in links}}
   syms = [f"-Wl-g{n}={a:#x}" for n, a in known.items() if f"S {n} Ref".encode() in lib] # the linker refuses a symbol nobody uses
   locs = ["--code-loc", hex(code), "--xram-loc", hex(ctrl.data), "--xram-size", "0x5C00", "--data-loc", "0x43", "--iram-size", "0x80", "-Wl-bBSEG=2"]
-  with tempfile.TemporaryDirectory() as d:
-    pathlib.Path(d, "p.rel").write_bytes(lib)
-    pathlib.Path(d, "p.lst").touch()
-    ret = subprocess.run([*SDCC, "--nostdlib", *locs, *syms, "p.rel"], cwd=d, capture_output=True, text=True)
-    if "Insufficient ROM" in ret.stdout + ret.stderr: raise MemoryError(f"8051 code ram is full: {name} does not fit at {code:#x}")
-    if ret.returncode or "?ASlink" in ret.stdout: raise RuntimeError(f"8051 link of {name} failed: {ret.stdout}{ret.stderr}")
-    ihx, sym = (pathlib.Path(d, f"p.{ext}").read_text() for ext in ("ihx", "map"))
+  ihx, sym = asm24_link(lib, name, (*locs, *syms))
 
   # the image from its hex records, loaded 512 bytes a transfer
   recs = [(int(line[3:7], 16) - code, bytes.fromhex(line[9:-2])) for line in ihx.splitlines() if line[7:9] == "00"]
