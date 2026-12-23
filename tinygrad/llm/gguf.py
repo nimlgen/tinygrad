@@ -265,27 +265,45 @@ class GGUFPackedTable:
   def read(self, start:int|UOp, n:int, device:str|tuple[str, ...]|None) -> Tensor:
     return ggml_data_to_tensor(self.rows[start:start+n].to(device).flatten(), n*int(self.rows.shape[1])*self.width, self.typ)
 
-def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:tuple[str, ...],
-               shard_map:dict[str, int]|None=None, repeats:dict[str, int]|None=None) -> dict[str, Tensor]:
+def gguf_copy(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:tuple[str, ...],
+              shard_map:dict[str, int], repeats:dict[str, int]) -> tuple[list[Tensor], dict[str, Tensor]]:
   """
   Loads the parsed `entries` on `devices`: a tensor in `shard_map` is sharded on the given axis, the others are copied to every device.
   A tensor in `repeats` is first cut into `len(devices)//repeats` row blocks that are each repeated `repeats` times.
+  Returns the loaded buffers and the packed data of each tensor in them.
   """
-  n, packed, shard_map = len(devices), {}, shard_map or {}
-  for name, r in (repeats or {}).items():
+  n, packed = len(devices), {}
+  for name, r in repeats.items():
     data, shape, typ = entries[name]
     if n % r or shape[0] % (n//r): raise ValueError(f"{name}: can't repeat {shape} {r} times over {n} devices")
     entries[name] = (data.to("CPU").reshape(n//r, -1).repeat_interleave(r, 0).flatten(), (shape[0]*r, *shape[1:]), typ)
+  runs: list[tuple[UOp, int, int]] = []
+  spans: dict[str, tuple[int, int]] = {}
   for name, (data, shape, typ) in entries.items():
-    if (axis:=shard_map.get(name)) is None: packed[name] = data.shard(devices)
+    if n == 1:
+      # neighbours in a file are loaded with one copy
+      file, start = data.uop.buffer_view
+      first = runs.pop()[1] if runs and runs[-1][0] is file and 0 <= start-runs[-1][2] < 4096 else start
+      runs.append((file, first, start+data.nbytes()))
+      spans[name] = (len(runs)-1, start-first)
+    elif (axis:=shard_map.get(name)) is None: packed[name] = data.shard(devices)
     else:
       if shape[axis] % n or (axis == len(shape)-1 and shape[axis]//n % _GGML_QUANT.get(typ, (1,))[0]):
         raise ValueError(f"{name}: can't split {shape} on axis {axis} over {n} devices")
       parts = (data.to("CPU") if prod(shape[:axis]) > 1 else data).reshape(*shape[:axis], n, -1)
       packed[name] = parts.permute(axis, *range(axis), axis+1).shard(devices, 0)
+  loaded = [Tensor(file)[start:end].to(devices[0]) for file, start, end in runs] if n == 1 else list(packed.values())
   # TODO: shard copies the full tensor to every device
-  for t in packed.values(): t.realize()
+  for t in loaded: t.realize()
+  packed |= {name:loaded[i][start:start+entries[name][0].nbytes()] for name, (i, start) in spans.items()}
   for d in devices: Device[d].allocator.free_cache()
+  return loaded, packed
+
+def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:tuple[str, ...], shard_map:dict[str, int]|None=None,
+               repeats:dict[str, int]|None=None, refs:list[Tensor]|None=None) -> dict[str, Tensor]:
+  n, shard_map = len(devices), shard_map or {}
+  loaded, packed = gguf_copy(entries, devices, shard_map, repeats or {})
+  if refs is not None: refs.extend(loaded)
   def decode(name:str, shape:tuple[int, ...], typ:int) -> Tensor:
     decoded = ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ)
     if (axis:=shard_map.get(name)) is None: return decoded.reshape(shape)

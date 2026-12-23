@@ -3,11 +3,12 @@ import copy, enum, functools, itertools, json, math, pathlib, re
 from dataclasses import dataclass, replace
 from typing import Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
+from tinygrad.engine.jit import jit_save, jit_load
 from tinygrad.llm import ops
-from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
+from tinygrad.llm.gguf import gguf_parse, gguf_copy, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
 from tinygrad.llm.ops import amd_custom_kernels_supported
-from tinygrad.uop.ops import resolve, smax, ssimplify
+from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
 from tinygrad.helpers import unwrap, round_up, ceildiv, get_child
 
 StartPos = tuple[int|UOp, ...]
@@ -41,7 +42,7 @@ class Linear(nn.Linear):
   weight_scale_inv:Tensor|None = None
   weight_block_size:tuple[int, int] = (128, 128)
   def __init__(self, in_features:int, out_features:int, bias=True, groups:int=1):
-    super().__init__(in_features, out_features, bias)
+    self.weight, self.bias = Tensor.zeros(out_features, in_features), Tensor.zeros(out_features) if bias else None
     self.in_features, self.out_features, self.groups = in_features, out_features, groups
   def set_quantized(self, decoded:Tensor):
     self.weight = decoded
@@ -96,6 +97,7 @@ class ExpertWeights:
     return ret if not hasattr(self, 'bias') else ret + self.bias[sel]
 
 class ExpertGating(enum.IntEnum):
+  def __repr__(self): return str(self)
   SOFTMAX = 1
   SIGMOID = 2
   SOFTMAX_WEIGHT = 3  # softmax over the top-k selected logits
@@ -488,6 +490,7 @@ class LoopCtrl:
     return h * (1 - self.forget[n](z).tanh()) + m * self.gain[n](z).tanh()
 
 class FFNBlock:
+  ring:int = 0
   def __init__(self, config:TransformerConfig):
     self.config = config
 
@@ -619,7 +622,6 @@ class TransformerBlock(FFNBlock):
     if config.qk_norm: self.attn_q_norm, self.attn_k_norm = nn.RMSNorm(config.qk_norm, config.norm_eps), nn.RMSNorm(config.qk_norm, config.norm_eps)
     if config.attn_sinks: self.attn_sinks = {"weight": Tensor.zeros(config.n_heads)}
     self.indexer = Indexer(config) if config.indexer else None
-    self.ring = 0
 
   def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None) -> Tensor:
     q, k, v = self.attn_q(x), self.attn_k(x), self.attn_v(x)
@@ -1007,7 +1009,7 @@ class CompressedAttentionBlock(FFNBlock):
   __slots__ = ("kv_source",)
   def __init__(self, config:TransformerConfig, ratio:int, kv_source:CompressedAttentionBlock|None=None):
     super().__init__(config)
-    self.ratio, self.attn_sinks, self.kv_source, self.ring = ratio, {"weight": Tensor.zeros(config.n_heads)}, kv_source, 0
+    self.ratio, self.attn_sinks, self.kv_source = ratio, {"weight": Tensor.zeros(config.n_heads)}, kv_source
     self.attn_q_a, self.attn_q_a_norm = Linear(config.dim, config.q_lora_rank, bias=False), nn.RMSNorm(config.q_lora_rank, config.norm_eps)
     self.attn_q_b = Linear(config.q_lora_rank, config.n_heads * config.head_dim, bias=False)
     self.attn_kv, self.attn_kv_a_norm = Linear(config.dim, config.head_dim, bias=False), nn.RMSNorm(config.head_dim, config.norm_eps)
@@ -1239,7 +1241,7 @@ class Transformer:
   @functools.cached_property
   def looped_blk(self) -> list[Callable]:
     loop = unwrap(self.config.loop)
-    passes = [[copy.copy(b) for b in self.blk[loop.start:loop.end]] for _ in range(loop.count)]
+    self.loop_passes = passes = [[copy.copy(b) for b in self.blk[loop.start:loop.end]] for _ in range(loop.count)]
     def run_loop(prelude:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None, hiddens:list[Tensor]|None=None):
       h, prev_pass = prelude, None
       for i, blocks in enumerate(passes):
@@ -1257,7 +1259,8 @@ class Transformer:
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
-                shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int=3) -> tuple[Transformer, dict]:
+                shard:int=1, draft:Tensor|str|pathlib.Path|None=None, n_draft:int=3,
+                refs:list[Tensor]|None=None, jit:str|None=None) -> tuple[Transformer, dict]:
     # TODO: remove the need for copy to default device
     kv, entries = gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
     if draft is not None:
@@ -1299,8 +1302,9 @@ class Transformer:
     devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
     ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
     ep_axis = 0 if amd_custom_kernels_supported(devices) else None
-    state_dict = gguf_shard(entries, devices, {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items())
-                                               if v is not None}, repeats)
+    shard_map = {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items()) if v is not None}
+    if jit is not None: return Transformer.load(jit, gguf_copy(entries, devices, shard_map, repeats)[0]), kv
+    state_dict = gguf_shard(entries, devices, shard_map, repeats, refs)
 
     # all float state items should be float16, not float32
     state_dict = {k:v.cast('float16') if getenv("HALF", 1) and dtypes.is_float(v.dtype)
@@ -1545,8 +1549,30 @@ class Transformer:
       for s, data in zip(params, packed): s.replace(data.bitcast(s.dtype))
     return model, cfg
 
+  def export(self, fn:str, refs:list[Tensor]):
+    assert not self.config.ple and not self.config.dflash, "can't export per-layer embeddings or a draft model"
+    caches = [t for k,t in nn.state.get_state_dict(self).items() if re.search(r"\bcache_|_states?\b", k)]
+    zeros = [((b:=t.uop.storage_base).shape, b.dtype, b.device) for t in caches]
+    jits = {k:j for k,j in (("prefill_jit", self.prefill_jit), ("rollout_jit", self.rollout_jit)) if j.captured is not None}
+    for j in jits.values():  # the debug info of each kernel is most of the load time
+      hcq_calls = [c for c in unwrap(j.captured).toposort() if c.op is Ops.CALL and c.arg.hcq]
+      no_kernels = {c:c.replace(arg=replace(c.arg, hcq=replace(c.arg.hcq, kernels=()))) for c in hcq_calls}
+      j.captured = unwrap(j.captured).substitute(no_kernels, walk=True)
+    args = repr((self.config, self.token_embd.weight.device, [b.ring for b in self.blk], zeros))
+    jit_save(jits, fn, {"args":args}, refs=[refs, caches])
+
+  @staticmethod
+  def load(fn:str, refs:list[Tensor]) -> Transformer:
+    config, device, rings, zeros = eval(nn.state.safe_load_metadata(fn)[2]["__metadata__"]["args"])
+    model = Transformer(config)
+    model.token_embd.weight.to_(device)
+    for b,ring in zip(model.blk, rings): b.ring = ring
+    caches = [Tensor.zeros(shape, dtype=dtype, device=dev) for shape,dtype,dev in zeros]
+    for k,jit in jit_load(fn, refs=[refs, caches]).items(): setattr(model, k, jit)
+    return model
+
   def warmup(self, prefill:int=1):
-    for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
+    for i in range(2 if self.rollout_jit.captured is None else 1): list(zip(range(3), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))
 
   def get_start_pos(self, tokens:list[int]) -> int:
     # recurrent state can't be partially reused after divergence: reuse it only when tokens extend the cached prefix

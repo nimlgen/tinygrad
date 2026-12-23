@@ -1,14 +1,19 @@
-import unittest
+import tempfile, unittest
 import numpy as np
 from unittest.mock import patch
 from tinygrad import Tensor, UOp
-from tinygrad.nn.state import get_state_dict
+from tinygrad.nn.state import get_state_dict, get_parameters
 from tinygrad.llm.model import Transformer, TransformerConfig
 
 TEST_CONFIG = TransformerConfig(num_blocks=1, dim=64, hidden_dim=128, n_heads=2, n_kv_heads=2,
                            norm_eps=1e-5, vocab_size=100, head_dim=32, rope_theta=10000.0, rope_dim=32, v_head_dim=32, max_context=32)
 V_START_POS = UOp.variable("start_pos", 0, TEST_CONFIG.max_context-1)
 V_TOKS = UOp.variable("toks", 1, 32)  # 32 is the default chunk_size in generate
+
+def random_model() -> Transformer:
+  model = Transformer(TEST_CONFIG)
+  for t in get_state_dict(model).values(): t.replace(Tensor.uniform(*t.shape, low=-0.2, high=0.2)).realize()
+  return model
 
 class TestTransformerGenerate(unittest.TestCase):
   def test_warmup_then_generate_with_default_chunk(self):
@@ -136,7 +141,7 @@ class TestTransformerGenerate(unittest.TestCase):
       np.testing.assert_allclose(g[:, :, :, :8, :], r[:, :, :, :8, :], atol=1e-5)
 
   def test_kv_cache_resume_matches_fresh(self):
-    model = Transformer(TEST_CONFIG)
+    model = random_model()
 
     # generate 2 tokens, then abandon
     prompt = list(range(1, 6))
@@ -157,12 +162,21 @@ class TestTransformerGenerate(unittest.TestCase):
 
   def test_temperature_zero_is_greedy(self):
     """Temperature 0 (or near 0) should produce deterministic output."""
-    model = Transformer(TEST_CONFIG)
+    model = random_model()
     tokens = list(range(1, 6))
     results = [list(zip(range(5), model.generate(list(tokens)))) for _ in range(3)]
     # all runs should produce the same tokens
     self.assertEqual(results[0], results[1])
     self.assertEqual(results[1], results[2])
+
+  def test_export_load(self):
+    model = random_model()
+    tokens = [list(zip(range(5), model.generate(list(range(1, 6))))) for _ in range(2)]
+    with tempfile.NamedTemporaryFile(suffix=".safetensors") as f:
+      refs = get_parameters(model)
+      model.export(f.name, refs)
+      loaded = Transformer.load(f.name, refs)
+    self.assertEqual(list(zip(range(5), loaded.generate(list(range(1, 6))))), tokens[0])
 
   def test_recurrent_temperature_high_produces_variety(self):
     model = Transformer(TEST_CONFIG)

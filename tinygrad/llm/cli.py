@@ -1,8 +1,7 @@
 from __future__ import annotations
-import sys, argparse, json, time, re
+import sys, argparse, gc, json, time, re
 from typing import TYPE_CHECKING
-from tinygrad import nn
-from tinygrad.uop.ops import UOp, Ops
+from tinygrad import Tensor, nn
 from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, fetch, profile_marker, getenv, round_up
 from tinygrad.llm.model import Transformer
 from tinygrad.llm.tokenizer import SimpleTokenizer
@@ -74,6 +73,8 @@ def main():
                       help=f"Model choice ({', '.join(models.keys())}) or local GGUF file/HF checkpoint directory")
   parser.add_argument("--max_context", type=int, default=4096, help="Max Context Length")
   parser.add_argument("--serve", nargs='?', type=int, const=8000, metavar="PORT", help="Run OpenAI compatible API (optional port, default 8000)")
+  parser.add_argument("--export", metavar="FILE", help="Export the compiled model to a file, --jit FILE loads it")
+  parser.add_argument("--jit", metavar="FILE", help="Load the compiled model from --export, --model has to be the same GGUF")
   parser.add_argument("--warmup", action="store_true", help="warmup the JIT")
   parser.add_argument("--benchmark", nargs='?', type=lambda s: tuple(int(x) for x in (s if "," in s else f"0,{s}").split(",", 1)), const=(0, 20),
                       metavar="[PREFILL,]DECODE", help="Benchmark tok/s (PREFILL prompt tokens then DECODE new tokens, default 0,20)")
@@ -86,20 +87,27 @@ def main():
 
   # load the model
   st = time.perf_counter()
+  gc.disable()
+  refs: list[Tensor] = []
   with Context(DEBUG=max(DEBUG.value, 1 if args.serve else 0)):
     path = fetch(models.get(args.model, args.model))
-    assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
+    assert not ((args.draft or args.export or args.jit) and path.is_dir()), "draft model, export and jit are only supported with GGUF models"
     model, kv = (Transformer.from_hf(path, args.max_context, shard=args.shard) if path.is_dir() else
                  Transformer.from_gguf(path, args.max_context, shard=args.shard,
-                                       draft=fetch(args.draft) if args.draft else None, n_draft=args.draft_tokens))
+                                       draft=fetch(args.draft) if args.draft else None, n_draft=args.draft_tokens, refs=refs, jit=args.jit))
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
-  file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
-  print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "
+  print(f"loaded model \"{model_name}\" at {GlobalCounters.mem_used*1e-9/(time.perf_counter()-st):.2f} GB/s with {GlobalCounters.mem_used:,} bytes "
         f"and {sum(x.numel() for x in nn.state.get_parameters(model)):,} params, "
-        f"max context {args.max_context} on {nn.state.get_parameters(model)[0].device}")
+        f"max context {model.max_context} on {model.token_embd.weight.device}")
+
+  if args.export:
+    model.warmup()
+    return model.export(args.export, refs)
 
   # get tokenizer
   tok = SimpleTokenizer.from_hf(path, preset='glm4') if path.is_dir() else SimpleTokenizer.from_gguf_kv(kv)
+  gc.freeze()  # the model and the vocab stay alive, scanning them stalls the decode
+  gc.enable()
 
   # use the model's chat template if jinja2 is available (enables model-specific formatting)
   template: jinja2.Template|FallbackTemplate = FallbackTemplate(tok)
