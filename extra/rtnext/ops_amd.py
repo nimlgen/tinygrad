@@ -930,7 +930,6 @@ class AMDDevice(Compiled):
     if name in self.queues: return self.queues[name]
     rptr, wptr = (getattr(hsa.amd_queue_t, f"{x}_dispatch_id").offset for x in ("read", "write"))
     spec = BufferSpec(uncached=True, cpu_access=True)
-    # over pci they are host memory: a write to vram goes through the bar, and the engine may read the ring before it lands
     ring_dev, allocator = (self.device, self.allocator) if isinstance(self.iface, (KFDIface, USBIface)) else (host_of(), None)
     ring = Buffer(ring_dev, RING_SIZE, options=spec, preallocate=True, allocator=allocator)
     gart = Buffer(ring_dev, 0x100, options=spec, initial_value=bytes(0x100), allocator=allocator)

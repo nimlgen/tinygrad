@@ -109,7 +109,7 @@ def pci_open(pcibus:str, state:PCIDevState, vram_bar:int, reset_method:str="") -
   else: steps += [("driver_override", "vfio-pci"), ("subsystem/drivers_probe", pcibus), *[("reset_method", reset_method)] * bool(reset_method)]
   for path, value in steps:
     with open(f"{sysfs}/{path}", "w") as file: file.write(value)
-  with contextlib.suppress(OSError): # the bar of the vram gets its largest size, where it can be resized
+  with contextlib.suppress(OSError):
     sizes = int((resize:=pathlib.Path(f"{sysfs}/resource{vram_bar}_resize")).read_text(), 16)
     resize.write_text(str(sizes.bit_length() - 1))
   if iommu:
