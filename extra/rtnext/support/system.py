@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, mmap, array, ctypes, fcntl, contextlib, functools, struct
+import os, mmap, array, ctypes, fcntl, contextlib, functools, struct, pathlib
 from typing import Callable
 from tinygrad.uop.ops import Ops, UOp, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes, AddrSpace
@@ -110,8 +110,8 @@ def pci_open(pcibus:str, state:PCIDevState, vram_bar:int, reset_method:str="") -
   for path, value in steps:
     with open(f"{sysfs}/{path}", "w") as file: file.write(value)
   with contextlib.suppress(OSError): # the bar of the vram gets its largest size, where it can be resized
-    sizes = int(open(resize:=f"{sysfs}/resource{vram_bar}_resize").read(), 16)
-    with open(resize, "w") as file: file.write(str(sizes.bit_length() - 1))
+    sizes = int((resize:=pathlib.Path(f"{sysfs}/resource{vram_bar}_resize")).read_text(), 16)
+    resize.write_text(str(sizes.bit_length() - 1))
   if iommu:
     state.vfio, state.irq = vfio_open(pcibus), os.eventfd(0)
     state.cfg, state.cfg_off = state.vfio, vfio.VFIO_PCI_CONFIG_REGION_INDEX << 40 # VFIO_PCI_OFFSET_SHIFT is 40
