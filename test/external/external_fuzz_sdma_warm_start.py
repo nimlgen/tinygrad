@@ -4,7 +4,7 @@ CHILD_SCRIPT = """
 import os, random
 import numpy as np
 from tinygrad import Tensor, Device
-from tinygrad.runtime.ops_amd import AMDDevice
+from extra.rtnext.ops_amd import AMDDevice
 
 dev = Device["AMD"]
 for i in range({N}):

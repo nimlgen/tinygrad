@@ -7,7 +7,7 @@ Usage:
 """
 from tinygrad import Tensor, Device
 from tinygrad.helpers import Context
-from tinygrad.runtime.ops_amd import AMDDevice
+from extra.rtnext.ops_amd import AMDDevice
 
 if __name__ == "__main__":
   dev = Device["AMD"]

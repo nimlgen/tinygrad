@@ -583,6 +583,8 @@ jobs:
       - name: Run disk copy tests on MOCKPCI
         run: python -m pytest test/runtime/test_disk_tensor.py -k test_copy_from_disk
       - name: Run test_tiny on MOCKPCI over REMOTE
+        env:
+          RTNEXT: 0
         run: |
           python3 extra/remote/serve.py 6482 &
           trap 'kill $!' EXIT

@@ -576,6 +576,7 @@ jobs:
       if: ${{ matrix.dev != 'NV' }}
       env:
         DEV: PCI+AMD
+        RTNEXT: 0
       run: |
         PYTHONPATH=. python3 extra/remote/serve.py 6482 &
         server_pid=$!
