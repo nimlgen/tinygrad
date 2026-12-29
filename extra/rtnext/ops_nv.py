@@ -559,7 +559,7 @@ class PCIIface:
   def rm_control(self, obj, cmd, params=None, **kwargs): return gsp_rm_control(self, obj, cmd, params, ROOT, **kwargs)
 
   def alloc(self, size:int, host=False, uncached=False, cpu_access=False, **kwargs) -> BufferStorage: # vram, always
-    paddr = self.vram.alloc(size:=round_up(size, 0x1000))
+    paddr = self.vram.alloc(size:=round_up(size, 0x1000), 2 << 20 if size >= 8 << 20 else 0x1000) # a nic wants large pages
     va = (VRAM_UNCACHED if host or uncached else VRAM) + paddr
     view = self.bars[1].host.view(paddr, size) if host or cpu_access else None # the copy queue is faster for the others
     return BufferStorage(va, PCIAllocationMeta(None, view is not None, hMemory=paddr), view)

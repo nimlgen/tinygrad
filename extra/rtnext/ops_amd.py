@@ -872,7 +872,7 @@ class AMDAllocator(Allocator['AMDDevice']):
     self.window = TLSFAllocator(dev.iface.host_size - 0x1000, base=HOST + 0x1000, block_size=0x1000)
 
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
-    paddr = self.dev.iface.vram.alloc(size:=round_up(size, 0x1000))
+    paddr = self.dev.iface.vram.alloc(size:=round_up(size, 0x1000), 2 << 20 if size >= 8 << 20 else 0x1000) # a nic wants large pages
     cpu_access = options.host or options.cpu_access or not self.dev.props["copy"]
     return BufferStorage(VRAM[options.uncached] + paddr, paddr, self.dev.iface.bars[0].host.view(paddr, size) if cpu_access else None)
 
