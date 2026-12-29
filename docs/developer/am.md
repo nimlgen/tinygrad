@@ -15,6 +15,7 @@ If the IOMMU translates (not `iommu=pt`), tinygrad drives the GPU through vfio-p
 | AM_DEBUG | [0-4] | Sets the level of additional debugging information |
 | AM_POWER_LIMIT | [watts] | Sets the GPU power limit |
 | AM_PERF_LEVEL | [auto, high, low] | Sets the clock policy (default: auto with AM_POWER_LIMIT, high without) |
+| RTNEXT | [0] | Uses the previous runtime: it has REMOTE and SR-IOV virtual functions |
 
 ## AM Driver Details
 
