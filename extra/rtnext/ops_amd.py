@@ -819,7 +819,7 @@ class USBIface(PCIIface):
   def host_unmap(self, paddr:int, size:int): pass
 
   def __init__(self, dev:AMDDevice, dev_id:int):
-    self.count, self.host = 1, Device.canonicalize(f"ASM24:{dev_id}")
+    self.dev, self.count, self.host = dev, 1, Device.canonicalize(f"ASM24:{dev_id}")
     self.name, node = self.host, Device[self.host]
     self.bars, pci_id = usb_open(self.host, cfg:=4) # the fd of its config space is its bus
     dev.error_state = node.error_state
