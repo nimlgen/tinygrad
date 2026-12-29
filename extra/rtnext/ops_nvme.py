@@ -78,8 +78,8 @@ class NVMEDevice(Compiled):
     self.iface = self.nvme = self._select_iface(device)
     self.queues = dict[str, dict[str, Buffer]]()
     super().__init__(device, NVMEAllocator(self), None, props={"max_xfer": self.iface.max_xfer, "lba_shift": self.iface.lba_shift})
-    Compiled.link_bufs |= {to_name(device, f"gpu{i}", n): lambda b, i=i, n=n: self.queue(f"gpu{i}")[n] for i in range(16)
-                           for n in ("sq", "cq", "seq", "sq_db", "cq_db")}
+    names = ("sq", "cq", "seq", "sq_db", "cq_db")
+    Compiled.link_bufs |= {to_name(device, f"gpu{i}", n): lambda b, i=i, n=n: self.queue(f"gpu{i}")[n] for i in range(16) for n in names}
   def synchronize(self, timeout:int|None=None): pass
 
   def queue(self, name:str) -> dict[str, Buffer]: # one for each device that runs reads
