@@ -43,6 +43,9 @@ packages = [
   'tinygrad.runtime.support.nv',
   'tinygrad.uop',
   'tinygrad.viz',
+  'extra.rtnext',
+  'extra.rtnext.drivers',
+  'extra.rtnext.support',
 ]
 
 [tool.setuptools.package-data]
