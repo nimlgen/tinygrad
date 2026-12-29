@@ -2,8 +2,10 @@ import unittest
 from tinygrad.helpers import Timing, getenv
 from tinygrad import Tensor, Device, TinyJit
 from tinygrad.device import is_iface_usb
-from tinygrad.runtime.support.usb import HALF, CHUNK, SLOT
+from tinygrad.runtime.support.usb import HALF
 import numpy as np
+
+CHUNK, SLOT = HALF - 512, 0x4000
 
 class USBTestCase(unittest.TestCase):
   @classmethod

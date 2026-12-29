@@ -10,7 +10,7 @@ NVME, GPU, N = f"NVME:{getenv('NVME', 0)}", getenv("GPU", "AMD"), 256 << 20
 class TestNVME(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
-    cls.region = Tensor.empty(size:=Device[NVME].nvme.size, dtype=dtypes.uint8, device=NVME)[size - N:]
+    cls.region = Tensor.empty(size:=Device[NVME].iface.size, dtype=dtypes.uint8, device=NVME)[size - N:]
     cls.ref = cls.region.to(GPU).numpy()
     assert np.count_nonzero(np.bincount(cls.ref)) > 64, "the last 256 MiB of the drive hold no data to compare"
   def check(self, reads:list[tuple[int, int]]):

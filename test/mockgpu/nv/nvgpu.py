@@ -1,9 +1,10 @@
-import ctypes, time
+import ctypes, time, sys
 from tinygrad.runtime.autogen import nv_570 as nv_gpu
 from enum import Enum, auto
 from test.mockgpu.gpu import VirtGPU
 from test.mockgpu.helpers import ptx_run
 from tinygrad.helpers import to_mv
+from tinygrad.device import Device
 
 class SchedResult(Enum): CONT = auto(); YIELD = auto() # noqa: E702
 
@@ -74,8 +75,7 @@ class GPFIFO:
     return True
 
   def execute_qmd(self, qmd_addr):
-    from tinygrad.runtime.ops_nv import qmd_t
-    qmd = qmd_t(3).from_address(qmd_addr)
+    qmd = sys.modules[Device.get_class("NV").__module__].qmd_t(3).from_address(qmd_addr)
     prg_addr = qmd.program_address_lower + (qmd.program_address_upper << 32)
     const0 = to_mv(qmd.constant_buffer_addr_lower_0 + (qmd.constant_buffer_addr_upper_0 << 32), 0x160).cast('I')
     args_cnt, vals_cnt = const0[80], const0[81]

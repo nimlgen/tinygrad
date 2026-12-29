@@ -7,7 +7,7 @@ from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, Compiled, host_of
 from tinygrad.helpers import ceildiv, flatten, hi32, lo32, round_up, to_name
 from tinygrad.runtime.autogen import nvme, pci
-from extra.rtnext.support.system import PCIDevState, mem_load, mem_store, wait_cond, cfg_read, cfg_write, host_paddrs
+from tinygrad.runtime.support.system import PCIDevState, mem_load, mem_store, wait_cond, cfg_read, cfg_write, host_paddrs
 
 PCI_IDS = (0x15b7, (0x5030, 0x5050)) # vendor, devices
 SQE, CQE, ENTRIES = 1 << nvme.NVME_NVM_IOSQES, 1 << nvme.NVME_NVM_IOCQES, 0x1000 >> nvme.NVME_NVM_IOSQES # a queue is one page

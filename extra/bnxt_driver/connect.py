@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """CPU-driven SEND/RECV between hosts. Sync the tree first and run with PYTHONPATH=."""
-import atexit, json, shlex, subprocess, sys, time
+import json, shlex, subprocess, sys, time
+from tinygrad.device import Device
 from tinygrad.helpers import getenv
-from tinygrad.runtime.support.rdma.bnxtdev import BNXTDev, BNXTQP
-from tinygrad.runtime.support.system import PCIDevice
+from tinygrad.runtime.drivers.bnxt import BNXTQP, bnxt_alloc, bnxt_register_mem
 
 SIZE, ITERS = getenv("SIZE", 0x2000), getenv("ITERS", 257)
 
@@ -18,17 +18,16 @@ def write_json(stream, obj):
   stream.flush()
 
 def endpoint():
-  dev = BNXTDev(PCIDevice("bnxt", getenv("BNXT_PCI", "0000:41:00.0")))
-  atexit.register(dev.fini)
-  mem, pages = dev.pci_dev.alloc_sysmem(SIZE)
-  return dev, BNXTQP(dev), mem, pages[0], dev.register_mem(pages, SIZE)
+  iface = Device[f"RDMA:{getenv('BNXT_NIC', 0)}"].iface
+  mem, pages = bnxt_alloc(iface, SIZE)
+  return iface, BNXTQP(iface), mem.host, pages[0], bnxt_register_mem(iface, pages, SIZE)
 
-def info(dev, qp): return {"qpn":qp.qpn, "gid":dev.local_gid.hex(), "mac":dev.mac}
+def info(iface, qp): return {"qpn":qp.qpn, "gid":iface.local_gid.hex(), "mac":iface.mac}
 def connect(qp, peer): qp.connect(peer["qpn"], bytes.fromhex(peer["gid"]), peer["mac"])
 
 def server():
-  dev, qp, mem, addr, key = endpoint()
-  write_json(sys.stdout, info(dev, qp))
+  iface, qp, mem, addr, key = endpoint()
+  write_json(sys.stdout, info(iface, qp))
   connect(qp, read_json(sys.stdin))
   for i in range(ITERS):
     mem[:] = bytes(SIZE)
@@ -40,14 +39,14 @@ def server():
 if __name__ == "__main__":
   if "--server" in sys.argv: server()
   else:
-    env = {"PYTHONPATH":".", "BNXT_PCI":getenv("REMOTE_PCI", "0000:41:00.0"), "SIZE":str(SIZE), "ITERS":str(ITERS)}
+    env = {"PYTHONPATH":".", "BNXT_NIC":str(getenv("REMOTE_NIC", 0)), "SIZE":str(SIZE), "ITERS":str(ITERS)}
     command = f"cd {shlex.quote(getenv('REMOTE_DIR', 'tinygrad'))} && " + shlex.join([
       "env", *(f"{k}={v}" for k, v in env.items()), "python3", "-u", "extra/bnxt_driver/connect.py", "--server"])
     with subprocess.Popen(["ssh", "-o", "BatchMode=yes", getenv("REMOTE_HOST", "192.168.52.213"), command],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as remote:
       peer = read_json(remote.stdout)
-      dev, qp, mem, addr, key = endpoint()
-      write_json(remote.stdin, info(dev, qp))
+      iface, qp, mem, addr, key = endpoint()
+      write_json(remote.stdin, info(iface, qp))
       connect(qp, peer)
       start = time.perf_counter()
       for i in range(ITERS):

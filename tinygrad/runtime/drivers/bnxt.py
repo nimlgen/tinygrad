@@ -7,7 +7,7 @@ from tinygrad.dtype import dtypes
 from tinygrad.device import Buffer, Compiled, host_of
 from tinygrad.helpers import DEBUG, ceildiv, getenv, round_up, to_name, wait_cond
 from tinygrad.runtime.autogen import bnxt, pci
-from extra.rtnext.support.system import PCIDevState, mem_load, mem_store, cfg_read, cfg_write, pci_reset, host_paddrs
+from tinygrad.runtime.support.system import PCIDevState, mem_load, mem_store, cfg_read, cfg_write, pci_reset, host_paddrs
 
 PCI_IDS = (0x14e4, (0x1760,)) # vendor, devices
 BNXT_DEBUG = getenv("BNXT_DEBUG", 0)
