@@ -297,8 +297,7 @@ def _exec_span_s(linked:UOp, ctx:ExecContext) -> float:
 def _scan_amd_spills(dev:str) -> tuple[int, int, list[tuple[int, str]]]:
   """Inspect compiled AMD ELF descriptors in to_program_cache for VGPR spills (private_segment_size > 0)."""
   if not dev.startswith("AMD"): return 0, 0, []
-  try: from extra.rtnext.ops_amd import _amd_program_image
-  except ImportError: return 0, 0, []
+  _amd_program_image = sys.modules[Device.get_class("AMD").__module__]._amd_program_image
   spills: list[tuple[int, str]] = []
   for prg in to_program_cache.values():
     if len(prg.src) > 3 and isinstance(lib := prg.src[3].arg, bytes) and lib[:4] == b"\x7fELF" and lib[18:20] == b"\xe0\x00":
@@ -365,7 +364,7 @@ def _worker_compile(task:tuple[Any, UOp, Renderer, dict[str, Any]]) -> tuple[Any
 def _worker_hcq_compile(task:tuple[int, UOp, str, dict[str, Any]]) -> tuple[int, UOp]:
   idx, lin_compiled, dev_str, ctx = task
   with Context(**{**ctx, "DEV": dev_str, "ALLOW_DEVICE_USAGE": 0}):
-    import extra.rtnext.ops_amd, extra.rtnext.support.usb  # noqa: F401, E401
+    Device.get_class("AMD") # its rules
     return idx, lower_linear(lin_compiled, True)
 
 def _compile_cache_key(linear:UOp) -> tuple[Any, ...]:
